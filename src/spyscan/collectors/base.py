@@ -4,7 +4,7 @@ import io
 import os
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from spyscan.facts import Fact
 from spyscan.rules.proxy_hosts import PROXY_HOSTS, SCRIPT_EXTENSIONS
@@ -220,10 +220,12 @@ class ScanContext:
     resolves its state file from ``root``) gets it WITHOUT importing ``service``
     (that would be an import cycle -- service imports the collectors). ``now`` is a
     single scan-wide timestamp (epoch seconds) so time-sensitive collectors are
-    deterministic under test.
+    deterministic under test. ``problems`` collects what could not be checked
+    (service.collect_all), so the result can say so.
     """
     root: Path
     now: float
+    problems: list[str] = field(default_factory=list, compare=False)
 
 
 class Collector(ABC):

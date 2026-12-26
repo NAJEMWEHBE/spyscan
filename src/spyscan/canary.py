@@ -285,7 +285,7 @@ def _load_state_strict(state_path: Path) -> dict:
         # held or not permitted: the list itself may be fine, so never "delete it"
         raise OSError(f"the decoy list {state_path} could not be read ({e.strerror or e}). "
                       "Close the program that is using it, then try again") from e
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if data is None:
         raise DamagedStateError(state_path)

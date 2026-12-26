@@ -139,6 +139,16 @@ def _worst(files: list[str], signer) -> tuple[str, dict, list[str]]:
     return path, sig, silent
 
 
+def _defender_files(judged: str, files: list[str]) -> list[str]:
+    """What Defender looks at: the file that was judged, then the longest path the
+    command can mean. Never more, and no place that cannot be opened: the scans
+    are few, and names put in the way must not use them up."""
+    wanted = list(dict.fromkeys([judged, files[-1]]))
+    if len(files) > 1:
+        wanted = [p for p in wanted if _signature.resolve_image(p)]
+    return wanted
+
+
 def _hash_for(files: list[str], known: set[str]) -> str | None:
     """The sha256 a known-good hash rule may match: when a command can start
     several files, one that no rule knows speaks for all of them."""
@@ -404,7 +414,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # signed-but-abused binary should still be flagged), capped at defender_max
         # since each scan is ~2 min. Candidates are score-desc, so the cap keeps the
         # most-suspicious first.
-        for p in some if defender is not None else ():
+        for p in _defender_files(path, some) if defender is not None else ():
             if a.get("defender_hit"):
                 break                   # one bad file is enough
             if defender_used < defender_max:

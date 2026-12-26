@@ -85,6 +85,29 @@ def test_ordinary_commands_keep_the_floor(windows, cmd):
 
 
 @pytest.mark.parametrize("ext", ["", ".exe"])
+@pytest.mark.parametrize("where", ["{0}\\..\\System32", "{0}\\.", "%windir%\\.\\System32",
+                                   "%windir%\\System32\\..\\System32"])
+@pytest.mark.parametrize("host,args", [
+    ("cmd", "/c C:\\ProgramData\\evil.exe"), ("rundll32", "C:\\ProgramData\\evil.dll,Go"),
+    ("mshta", "https://example.invalid/x.hta"),
+    ("WindowsPowerShell\\v1.0\\powershell", "-w hidden -enc AAAA")])
+def test_dots_in_the_path_do_not_hide_the_payload(windows, where, host, ext, args):
+    # Windows runs '...\\System32\\..\\System32\\cmd.exe': no floor, and still a host
+    for fact in _facts(f"{where.format(windows)}\\{host}{ext} {args}"):
+        found = _look(fact, lambda p: dict(MS), first_look=True)
+        assert found.fact.attrs.get("script_payload"), (fact.kind, found.reasons)
+        assert found.bucket == Bucket.REVIEW
+
+
+def test_dots_in_a_shortcuts_target_do_not_hide_the_payload(windows):
+    from spyscan.collectors.autostart_native import _parse_startup
+    fact = _parse_startup([("user", "C:\\S", "a.lnk", "C:\\S\\a.lnk",
+                            f"{windows}\\..\\System32\\cmd.exe", "/c C:\\ProgramData\\evil.exe")])[0]
+    fact.attrs["from_temp"] = False
+    assert _look(fact, lambda p: dict(MS), first_look=True).bucket == Bucket.REVIEW
+
+
+@pytest.mark.parametrize("ext", ["", ".exe"])
 def test_the_arguments_are_kept_as_written(windows, ext):
     # '//B' is an option of wscript, not a network path
     for fact in _facts(f'{windows}\\wscript{ext} //B "F:\\tools\\start.vbs"'):
@@ -185,6 +208,30 @@ def test_defender_looks_at_every_file_the_command_can_start(tmp_path):
     found = _look(_facts(exe)[0], lambda p: dict(UNSIGNED), defender=defender)
     assert asked == [str(tmp_path / "Update"), exe]
     assert found.bucket == Bucket.ALERT
+
+
+def test_places_in_the_way_do_not_use_up_defenders_scans(tmp_path, monkeypatch):
+    folder = tmp_path / "a b c d e f"
+    folder.mkdir()
+    exe = folder / "evil.exe"
+    exe.write_bytes(b"MZ")
+    real = os.stat
+
+    def stat(p, *a, **k):
+        if str(p).startswith(str(tmp_path / "a")) and not str(p).startswith(str(folder)):
+            raise OSError(22, "the name of the file cannot be resolved", str(p), 1921)
+        return real(p, *a, **k)
+    monkeypatch.setattr(os, "stat", stat)
+    asked = []
+
+    def defender(p):
+        asked.append(p)
+        return {"defender_hit": p == str(exe), "threat": "x"}
+    for verdict in (UNSIGNED, MS):
+        asked.clear()
+        found = _look(_facts(str(exe))[1], lambda p: dict(verdict if p == str(exe) else UNKNOWN),
+                      defender=defender, defender_max=1)
+        assert asked == [str(exe)] and found.fact.attrs["defender_hit"]
 
 
 def test_one_known_hash_does_not_vouch_for_the_other_file(tmp_path):

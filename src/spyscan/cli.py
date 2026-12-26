@@ -39,6 +39,8 @@ def _print_result(result):
     s = result["summary"]
     print(f"findings: {s['total']}  ALERT: {s['alert']}  "
           f"REVIEW: {s['review']}  allowlisted: {s['allowlisted']}")
+    for gap in result.get("meta", {}).get("not_checked", ()):
+        print(f"  WARNING: not checked: {gap}")
     if s.get("unchecked"):
         n = s["unchecked"]
         print(f"  WARNING: {n} entr{'y' if n == 1 else 'ies'} gave no answer to the signature "

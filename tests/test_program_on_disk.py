@@ -101,6 +101,7 @@ def test_the_files_a_command_can_start(tmp_path, monkeypatch):
     assert program_files("%SPY_DIR%\\my.tools v2\\a.exe") == [exe]
     assert program_files(f'"{exe}" -k x') == [exe]
     assert program_files(f'"{exe[:-4]}" -k x') == [exe]
+    assert program_files(f'"{exe[:-4]} " -k x') == [exe]         # Windows drops the blank
     assert program_files(f"{tmp_path}\\gone.exe") == []
     for odd in ("", " ", '"', "gone here\\a.exe", "C:\\a\0b c", "C:\\" + "a " * 20000):
         assert program_files(odd) == []

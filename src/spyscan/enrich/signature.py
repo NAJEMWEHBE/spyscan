@@ -99,7 +99,8 @@ def program_files(command: str) -> list[str]:
     """
     c = plain_path(expand_path(str(command or "").strip(" \t\r\n")))
     if c.startswith('"'):
-        prefixes = [plain_path(c[1:].partition('"')[0])]
+        quoted = plain_path(c[1:].partition('"')[0])
+        prefixes = [quoted, quoted.rstrip(" ")]          # Windows drops blanks at the end
     else:
         prefixes = [c[:i] for i, ch in enumerate(c[:_MAX_PATH_TRIED]) if ch in " \t"]
         prefixes += [c] if len(c) <= _MAX_PATH_TRIED else []

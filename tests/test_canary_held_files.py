@@ -112,7 +112,9 @@ def test_a_list_that_is_only_held_is_not_called_damaged(tmp_path, monkeypatch, a
 
 @pytest.mark.parametrize("content", ['{"canaries": [{}]}', '{"canaries": ["x"]}',
                                      '{"canaries": {"a": 1}}', '{"canaries": [{"path": "C:/x"}]}',
-                                     '{"canaries": [{"path": 5}]}'])
+                                     '{"canaries": [{"path": 5}]}',
+                                     pytest.param('{"canaries": ' + "[" * 200000 + "]" * 200000
+                                                  + "}", id="nested too deeply")])
 def test_a_list_with_unusable_rows_is_damaged_not_a_crash(tmp_path, content):
     state = tmp_path / "canary_state.json"
     state.write_text(content)

@@ -138,6 +138,13 @@ def _win_path(path: str) -> str | None:
     return ntpath.normpath("\\".join(parts))
 
 
+def _rough_path(path: str) -> str:
+    """``path`` with ``.`` and ``..`` folded, only to learn the program's NAME:
+    Windows runs ``System32\\..\\System32\\cmd.exe`` too. Never good enough for the
+    floor, which needs _win_path."""
+    return ntpath.normpath(expand_path(path).strip(" \t\r\n").replace("/", "\\"))
+
+
 def _exe_name(name: str) -> str:
     """'C:\\x\\Cmd.Exe' -> 'cmd.exe'; 'cmd' -> 'cmd.exe' (Windows adds .exe)."""
     base = ntpath.basename(name.strip()).lower()
@@ -311,13 +318,19 @@ def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], Comman
     elif not _in_system_folders(path):
         refusal = REFUSED_OUTSIDE
     names = {_exe_name(str(attrs.get("original_filename") or "")),
-             _exe_name(path or ""), _exe_name(image_path or "")} - {""}
+             _exe_name(_rough_path(target) if path is None else path),
+             _exe_name(_rough_path(image) if image_path is None else image_path)} - {""}
     image_host = _is_host(names)
     hosts: list[tuple[set[str], CommandCut | None]] = []
     for command, cut in zip(commands, launches):
         lpath = _win_path(cut.program) if cut.program else ""
         if lpath is None:
-            hosts.append((names, None))
+            # unreadable for the floor, but the payload check still wants to know
+            # what a host is handed
+            lnames = {_exe_name(_rough_path(cut.program))} - {""}
+            is_host = image_host or _is_host(lnames)
+            hosts.append((names | lnames, CommandCut(cut.program, cut.args, False)
+                          if is_host else None))
             continue
         lnames = {_exe_name(lpath)} - {""}
         if image_host and not lnames <= names:

@@ -87,6 +87,36 @@ def test_a_decoy_list_that_cannot_be_read_is_not_no_decoys():
 
 
 @pytest.mark.skipif(NODE is None, reason="needs Node to run app.js")
+def test_the_old_decoy_rows_go_when_the_list_cannot_be_read():
+    script = HARNESS[:HARNESS.index("ctx.route")] + (
+        # after the page's own first refresh has finished
+        "setTimeout(() => {"
+        "get('canaryList').innerHTML = 'old rows'; get('canaryList').hidden = false;"
+        "get('canaryMeta').textContent = '1 armed';"
+        "ctx.fetch = async () => ({ ok: false, json: async () => ({ error: 'damaged' }) });"
+        "vm.runInContext('refreshCanary()', ctx).then(() => console.log(JSON.stringify("
+        "[get('canaryList').innerHTML, get('canaryList').hidden, get('canaryMeta').textContent])));"
+        "}, 50);")
+    out = subprocess.run([NODE, "-e", script, str(APP_JS), "", "0", ""],
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == ["", True, ""]
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node to run app.js")
+def test_a_clean_verdict_names_the_part_that_was_not_checked():
+    script = HARNESS[:HARNESS.index("ctx.route")] + (
+        "vm.runInContext('showVerdict({alert: 0, review: 0, info: 5, unchecked: 0}, "
+        "{not_checked: [\"decoys: the list is damaged\"]})', ctx);"
+        "console.log(JSON.stringify(get('verdictSub').textContent));")
+    out = subprocess.run([NODE, "-e", script, str(APP_JS), "", "0", ""],
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert out.returncode == 0, out.stderr
+    said = json.loads(out.stdout)
+    assert "decoys: the list is damaged" in said and "likely clean" not in said
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node to run app.js")
 def test_clearing_names_the_decoys_that_were_not_found():
     said = _panel("doCanaryClear()", {"ok": True, "removed": [], "missing": ["E:\\d\\b.txt"],
                                       "failed": [], "deployed": False})

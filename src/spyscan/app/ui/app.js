@@ -105,10 +105,15 @@ async function refreshCanary() {
   let d;
   try { d = await getJSON("/api/canary/status"); }
   catch (e) { $("canaryStatus").textContent = "Could not reach the local service."; return; }
-  if (d.error) { $("canaryStatus").textContent = `The decoys cannot be checked: ${d.error}`; return; }
 
   const list = $("canaryList");
   const meta = $("canaryMeta");
+  if (d.error) {
+    $("canaryStatus").textContent = `The decoys cannot be checked: ${d.error}`;
+    list.hidden = true; list.innerHTML = "";
+    meta.textContent = "";
+    return;
+  }
   const clearBtn = $("canaryClearBtn");
 
   if (!d.deployed) {
@@ -223,7 +228,8 @@ async function doCanaryAuditCopy() {
 
 /* ---------- verdict ---------- */
 
-function showVerdict(summary) {
+function showVerdict(summary, meta) {
+  const gaps = (meta && meta.not_checked) || [];
   let bucket, title, sub, icon;
   if (summary.alert > 0) {
     bucket = "ALERT"; icon = "!";
@@ -236,13 +242,16 @@ function showVerdict(summary) {
   } else {
     bucket = "CLEAN"; icon = TICK;
     title = "No high-risk findings";
-    sub = "Device likely clean - but a clean result is not proof (see limits).";
+    sub = gaps.length || summary.unchecked > 0
+      ? "Nothing high-risk in what could be checked."
+      : "Device likely clean - but a clean result is not proof (see limits).";
   }
   if (summary.unchecked > 0) {
     const n = summary.unchecked;
     sub += ` ${n} entr${n === 1 ? "y" : "ies"} gave no answer to the signature check ` +
            `and stay${n === 1 ? "s" : ""} unchecked: see the HTML report.`;
   }
+  for (const gap of gaps) sub += ` Not checked: ${gap}.`;
   verdict.className = "verdict " + bucket;
   verdictIcon.textContent = icon;
   verdictTitle.textContent = title;
@@ -302,7 +311,7 @@ async function doScan(route = "/api/scan") {
         : "Scan failed: " + (data && data.error ? data.error : `HTTP ${status}`);
       return;
     }
-    showVerdict(data.summary);
+    showVerdict(data.summary, data.meta);
     renderFindings(data.findings || [], data.summary);
     reportBtn.disabled = false;
     setScanning(false);
