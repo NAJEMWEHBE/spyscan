@@ -182,13 +182,19 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
     A second deploy ADDS to the existing state (audit #8): decoys planted earlier
     stay tracked, so check() still watches them and clear() still removes them.
 
+    The list is saved before anything is planted, so a folder that cannot be
+    written to raises with no decoy on disk; if the save after planting fails,
+    the new decoys are removed again. A decoy is never left untracked.
+
     Returns a summary dict: {planted, state_path, canaries:[paths...], skipped}.
     """
     targets = [Path(t) for t in (targets if targets is not None else _default_targets())]
     state_path = Path(state_path) if state_path is not None else default_state_path()
     rng = rng if rng is not None else random.SystemRandom()
     names = list(names) if names is not None else default_names(rng)
-    previous = (_load_state(state_path) or {}).get("canaries") or []
+    before = _load_state_strict(state_path)
+    previous = before.get("canaries") or []
+    _save_state(state_path, {**before, "canaries": list(previous)})
     tracked = {str(r.get("path", "")).lower() for r in previous}
 
     records: list[dict] = []
@@ -218,13 +224,50 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
 
     state = {"canaries": list(previous) + records, "deployed_at": now,
              "atime_note": ATIME_NOTE}
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    try:
+        _save_state(state_path, state)
+    except OSError:
+        for r in records:
+            Path(r["path"]).unlink(missing_ok=True)
+        raise
 
     return {"planted": len(records),
             "state_path": str(state_path),
             "canaries": [r["path"] for r in records],
             "skipped": skipped}
+
+
+class DamagedStateError(OSError):
+    """The decoy list exists but cannot be read, so nobody knows which files are
+    decoys. It is left as it is: it is the only record of where they are."""
+
+    def __init__(self, state_path: Path):
+        super().__init__(f"the decoy list {state_path} is damaged and was left as it is. "
+                         "Look for the decoys on the Desktop, in Documents and in the app's "
+                         "canaries folder, then delete that file")
+
+
+def _load_state_strict(state_path: Path) -> dict:
+    """The state, {} when there is no state file, DamagedStateError when there
+    is one that cannot be read."""
+    if not Path(state_path).exists():
+        return {}
+    data = _load_state(state_path)
+    if data is None:
+        raise DamagedStateError(state_path)
+    return data
+
+
+def _save_state(state_path: Path, state: dict) -> None:
+    """Write the state in one step: a failure part-way leaves the old file whole."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_name(state_path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(tmp, state_path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _load_state(state_path: Path) -> dict | None:
@@ -321,14 +364,16 @@ def check(state_path: Path | None = None, now: float = 0.0) -> list[dict]:
 def clear(state_path: Path | None = None) -> dict:
     """Remove every planted canary file, then the state file itself.
 
-    Safe to call when nothing was deployed (missing/unreadable state -> no-op).
+    Safe to call when nothing was deployed (no state file -> no-op). Raises
+    DamagedStateError, touching nothing, when the state cannot be read, and
+    OSError when the decoys are gone but the state file could not be deleted.
     A decoy that is still there but could not be deleted (open in another
     program, no permission) is ``failed``, not ``missing``: it stays in the state
     file, so check() still watches it and a later clear() can still remove it.
     Returns {removed:[paths...], missing:[paths...], failed:[paths...]}.
     """
     state_path = Path(state_path) if state_path is not None else default_state_path()
-    data = _load_state(state_path)
+    data = _load_state_strict(state_path)
     removed: list[str] = []
     missing: list[str] = []
     failed: list[dict] = []
@@ -344,12 +389,13 @@ def clear(state_path: Path | None = None) -> dict:
             except Exception:
                 failed.append(rec)
     if failed:
-        state_path.write_text(json.dumps({**data, "canaries": failed}, indent=2),
-                              encoding="utf-8")
+        _save_state(state_path, {**data, "canaries": failed})
         return {"removed": removed, "missing": missing,
                 "failed": [str(Path(r["path"])) for r in failed]}
     try:
-        Path(state_path).unlink()
-    except Exception:
-        pass
+        state_path.unlink(missing_ok=True)
+    except OSError as e:
+        raise OSError(f"the decoys were removed, but their list {state_path} could not be "
+                      f"deleted ({e.strerror or e}). Until it is, they show as tripped: close "
+                      "the program using it and clear again") from e
     return {"removed": removed, "missing": missing, "failed": []}

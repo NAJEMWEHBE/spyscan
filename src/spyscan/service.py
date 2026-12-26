@@ -12,6 +12,7 @@ argument so tests can repoint them via tmp_path, exactly like the CLI tests do.
 from __future__ import annotations
 import glob
 import socket
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -50,10 +51,15 @@ def _root(root: Path | None) -> Path:
 
 
 def storage_error(err: Exception, root: Path | None = None) -> str:
-    """One sentence for a file or database error, naming the folder spyscan
-    writes to: the usual cause is running it from a place that is read-only."""
-    return (f"could not read or write its files in {_root(root)}: {err}. Run it from a "
-            "folder you can write to, such as one inside Documents.")
+    """What a file or database error means for the user, naming the folder
+    spyscan writes to, with advice only where the fault is known."""
+    folder = _root(root)
+    if isinstance(err, sqlite3.DatabaseError) and not isinstance(err, sqlite3.OperationalError):
+        return (f"baseline.db is damaged ({err}). Delete {folder / 'baseline.db'} and set a "
+                "new baseline on a machine you trust.")
+    advice = (" Run it from a folder you can write to, such as one inside Documents."
+              if isinstance(err, (PermissionError, sqlite3.OperationalError)) else "")
+    return f"could not read or write its files in {folder}: {err}.{advice}"
 
 
 def indicators_dir(root: Path | None = None) -> Path:
@@ -205,7 +211,7 @@ def run_scan(root: Path | None = None, db: Path | None = None, *,
 
     current, kw = _scan_inputs(root, collect, log, enable_defender, ind,
                                allowlist_file, dns)
-    findings = build_findings(base, current, max_enrich=50, **kw)
+    findings = build_findings(base, current, **kw)
     return _write_reports(root, findings, {})
 
 
@@ -243,8 +249,7 @@ def run_triage(root: Path | None = None, *, collect=None, log=print,
     root = _root(root)
     current, kw = _scan_inputs(root, collect, log, enable_defender, ind,
                                allowlist_file, dns)
-    # every persistence image is a signature candidate here, so the cap is higher
-    findings = build_findings([], current, max_enrich=150, first_look=True, **kw)
+    findings = build_findings([], current, first_look=True, **kw)
     return _write_reports(root, findings, {"mode": FIRST_LOOK_MODE})
 
 

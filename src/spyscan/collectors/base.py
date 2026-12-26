@@ -2,10 +2,12 @@ from __future__ import annotations
 import csv
 import io
 import os
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 from spyscan.facts import Fact
+from spyscan.rules.proxy_hosts import PROXY_HOSTS, SCRIPT_EXTENSIONS
 
 # Temp-ish path fragments: an image/exe/launch path containing one of these runs
 # from a user-writable, low-trust location (%TEMP%, AppData) -- a strong "not a
@@ -15,16 +17,28 @@ _TEMPISH = ("\\appdata\\local\\temp\\", "\\windows\\temp\\", "\\appdata\\roaming
 
 
 def expand_path(text: str) -> str:
-    """``text`` with its environment variables expanded the way the signature
-    probe expands a path (``enrich.signature.resolve_image``): tasks and
-    services keep raw ``%TEMP%`` / ``%ComSpec%`` / ``%windir%`` in their
-    commands, and a test on the raw text never sees the folder they name.
-    Unknown variables stay as written. Never raises."""
+    """``text`` with its ``%NAME%`` variables expanded the way Windows expands
+    them: tasks and services keep raw ``%TEMP%`` / ``%ComSpec%`` / ``%windir%``
+    in their commands, and a test on the raw text never sees the folder they
+    name. Unknown variables stay as written. Not ``os.path.expandvars``: that
+    also expands ``$NAME``, which Windows reads as a plain folder name, so the
+    file checked was not the file that runs. Never raises."""
     s = str(text or "")
-    try:
-        return os.path.expandvars(s)
-    except Exception:
-        return s
+    out, pos = [], 0
+    while True:
+        start = s.find("%", pos)
+        end = s.find("%", start + 1) if start >= 0 else -1
+        if end < 0:
+            return "".join(out) + s[pos:]
+        value = os.environ.get(s[start + 1:end]) if end > start + 1 else None
+        if value is None:
+            out.append(s[pos:end])          # the closing % may open the next name
+            pos = end if end > start + 1 else end + 1
+            if pos > end:
+                out.append("%")
+        else:
+            out.append(s[pos:start] + value)
+            pos = end + 1
 
 
 def is_tempish(path: str) -> bool:
@@ -77,6 +91,19 @@ def has_csv_column(raw: bytes, column: str) -> bool:
     return column in (h.strip() for h in header)
 
 
+# The end of a program name in an unquoted command. Any other character after
+# .exe belongs to the name: Windows runs 'sc.exe.bat' and 'sc.exe<no-break space>'.
+_EXE_END_RE = re.compile(r'\.exe(?=$|[ \t",;/])', re.IGNORECASE)
+
+
+def _runs_other_code(word: str) -> bool:
+    """True when ``word`` names a script or a script/proxy host (cmd,
+    powershell...), with or without its .exe."""
+    name = expand_path(word).replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    return (name if "." in name else name + ".exe") in PROXY_HOSTS or \
+        os.path.splitext(name)[1] in SCRIPT_EXTENSIONS
+
+
 def exe_from_command(cmd: str) -> str:
     """Best-effort image path out of a launch command (Run value, service
     PathName, task action).
@@ -84,20 +111,20 @@ def exe_from_command(cmd: str) -> str:
     ``"C:\\Program Files\\App\\a.exe" -x`` -> ``C:\\Program Files\\App\\a.exe``
     ``C:\\Windows\\system32\\userinit.exe,`` -> ``C:\\Windows\\system32\\userinit.exe``
     ``rundll32.exe foo,Bar``                 -> ``rundll32.exe``
+    ``cmd /c C:\\ProgramData\\x.exe``         -> ``cmd`` (the host, not its argument)
     Returns "" for an empty command. Never raises.
     """
-    c = (cmd or "").strip()
+    c = (cmd or "").strip(" \t\r\n")
     if not c:
         return ""
     if c[0] == '"':
         end = c.find('"', 1)
         return c[1:end] if end > 0 else c[1:]
-    low = c.lower()
-    idx = low.find(".exe")
-    if idx != -1:
-        return c[:idx + 4]
-    parts = c.split()
-    return parts[0] if parts else c
+    first = re.split(r"[ \t]", c, maxsplit=1)[0]
+    if _runs_other_code(first):
+        return first
+    m = _EXE_END_RE.search(c)
+    return c[:m.end()] if m else first
 
 
 @dataclass(frozen=True)

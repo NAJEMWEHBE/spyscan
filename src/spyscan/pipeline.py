@@ -71,18 +71,14 @@ def _procname_for(f: Fact) -> str:
     return f.attrs.get("entry") or f.label.split(" ")[0]
 
 
-def _default_signer(path: str) -> dict:
-    """Real, defaulted signer: thin wrapper over enrich.signature.authenticode.
-
-    Never raises (authenticode swallows its own errors); returns unknown on any
-    failure so a slow/failed signing call can never crash the scan.
-    """
+def _check_signatures(paths: list[str]) -> dict[str, dict]:
+    """The real signature check, for every path at once. Never raises: a path
+    left out of the answer is unknown (not unsigned) to the caller, so a failed
+    check can neither crash the scan nor score a file as unsigned."""
     try:
-        return _signature.authenticode(path)
+        return _signature.authenticode_many(paths)
     except Exception:
-        # unknown (None), not unsigned (False): a failed/slow signer must not be
-        # penalized as unsigned by score_fact (see enrich.signature.authenticode).
-        return {"signed": None, "verified": None, "trusted_ms": False, "signer": ""}
+        return {}
 
 
 def _exe_path_for(f: Fact) -> str:
@@ -214,7 +210,7 @@ def _apply_allowlist(a: dict, entity_key: str, allowlist: Allowlist,
 
 def build_findings(baseline: list[Fact], current: list[Fact],
                    ioc: IOCMatcher, *, signer=None, defender=None,
-                   max_enrich: int = 50, defender_max: int = 10,
+                   max_enrich: int | None = None, defender_max: int = 10,
                    log=print, allowlist=None, dns=None,
                    first_look: bool = False) -> list["Finding"]:
     """Mark is_new via baseline diff, enrich with IOC hits, score, then run a
@@ -222,13 +218,13 @@ def build_findings(baseline: list[Fact], current: list[Fact],
     process/autostart facts and re-score just those.
 
     Args:
-      signer:    callable(path)->{signed,verified,trusted_ms,signer}. Defaults to
-                 a thin wrapper over enrich.signature.authenticode (real, but
-                 only ever called for at most ``max_enrich`` candidates).
+      signer:    callable(path)->{signed,verified,trusted_ms,signer}. None (the
+                 default) checks every candidate's real signature in one go.
       defender:  callable(path)->{defender_hit,threat}, or None (off by default;
                  a heavy per-file MpCmdRun scan ~2 min each, so opt-in only).
-      max_enrich: hard cap on signer/hash calls; surplus candidates are skipped
-                 with a one-line notice (never a silent cap).
+      max_enrich: optional cap on signer/hash calls; surplus candidates are
+                 skipped with a one-line notice. The service sets none: the app
+                 shows no log, so there a cap would be a silent one.
       defender_max: separate, tighter cap on the Defender scans -- only the most
                  -suspicious ``defender_max`` files STILL actionable after the
                  signature check are scanned; the rest log a skip notice.
@@ -249,8 +245,6 @@ def build_findings(baseline: list[Fact], current: list[Fact],
       * dns_lookup        -- a cached lookup of a listed domain that no connection
                             explains becomes its own finding.
     """
-    if signer is None:
-        signer = _default_signer
     if allowlist is None:
         allowlist = Allowlist.load(_default_allowlist_path())
 
@@ -303,22 +297,27 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                         reverse=True)
     else:
         candidates.sort(key=lambda x: x.score, reverse=True)
-    if len(candidates) > max_enrich:
+    if max_enrich is not None and len(candidates) > max_enrich:
         skipped = len(candidates) - max_enrich
         log(f"  [enrich] {len(candidates)} candidates, cap {max_enrich}: "
             f"skipping {skipped} (raise max_enrich to enrich more)")
         candidates = candidates[:max_enrich]
 
+    # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
+    # Defender see the same file the signer does (audit #10)
+    paths = [_signature.resolve_image(p) or p
+             for p in (_exe_path_for(fd.fact) for fd in candidates)]
+    if signer is None:
+        checked = _check_signatures(sorted(set(paths) - {""}))
+        signer = lambda p: checked.get(p) or {}
+    built_names: dict[str, str] = {}     # path -> OriginalFilename (svchost.exe: 200 services)
+
     # Defender is opt-in AND heavy (per-file MpCmdRun ~2 min), so it is capped hard
     # at defender_max -- the most-suspicious candidates first (list is score-desc).
     defender_used = defender_skipped = 0
-    for fd in candidates:
-        path = _exe_path_for(fd.fact)
+    for fd, path in zip(candidates, paths):
         if not path:
             continue
-        # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
-        # Defender see the same file the signer does (audit #10)
-        path = _signature.resolve_image(path) or path
         a = fd.fact.attrs
         try:
             sig = signer(path)
@@ -334,7 +333,9 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                 # folder, and the name built into it (a renamed cmd.exe is still
                 # cmd), not a re-spelling of the command line
                 a["signed_image"] = path
-                a["original_filename"] = _peinfo.original_filename(path)
+                if path not in built_names:
+                    built_names[path] = _peinfo.original_filename(path)
+                a["original_filename"] = built_names[path]
         except Exception:
             pass  # treat as unknown -- never crash the scan
         # hash enrichment: compute the file's sha256 so a user sha256/md5 allowlist

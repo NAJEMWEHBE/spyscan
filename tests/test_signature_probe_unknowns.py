@@ -42,8 +42,9 @@ def fake_windows(tmp_path, monkeypatch):
     calls = []
 
     def fake_run(args, **kw):
-        calls.append(json.loads(kw["input"].decode("ascii")))
-        return types.SimpleNamespace(stdout=b"Valid|CN=Microsoft Windows, O=Microsoft Corporation",
+        calls.extend(json.loads(kw["input"].decode("ascii")))
+        return types.SimpleNamespace(stdout=b'{"i": 0, "status": "Valid", "signer": '
+                                            b'"CN=Microsoft Windows, O=Microsoft Corporation"}',
                                      stderr=b"", returncode=0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)

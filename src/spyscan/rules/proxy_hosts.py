@@ -9,7 +9,8 @@ Source: the LOLBAS project (https://lolbas-project.github.io/, api/lolbas.json),
 every executable in its "Execute" and "AWL Bypass" categories, checked against
 the list on 2026-11-10. Added by hand: the PowerShell hosts and cmd (the
 original script hosts), and certutil and curl (LOLBAS files them under
-"Download": they fetch a payload for whatever runs next). Script and library
+"Download": they fetch a payload for whatever runs next), and tar (its
+--use-compress-program runs any command). Script and library
 entries of LOLBAS (.vbs, .ps1, .dll...) are covered by SCRIPT_EXTENSIONS and by
 the hosts that load them (rundll32, regsvr32...). Names are lower-case file
 names as Windows runs them; when updating, add, never rename.
@@ -18,13 +19,17 @@ from __future__ import annotations
 
 # PowerShell hosts: their command-line flags are read for a payload (first look).
 POWERSHELL_HOSTS = frozenset({
-    "powershell.exe", "pwsh.exe", "powershell_ise.exe", "sqlps.exe", "sqltoolsps.exe",
+    "powershell.exe", "pwsh.exe", "pwsh.dll", "powershell_ise.exe", "sqlps.exe", "sqltoolsps.exe",
 })
 
 PROXY_HOSTS = POWERSHELL_HOSTS | frozenset({
     # the original script/proxy hosts
     "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe",
-    "certutil.exe", "curl.exe",
+    "certutil.exe", "curl.exe", "tar.exe",
+    # listed hosts whose OriginalFilename differs from the name they ship under, so
+    # a renamed copy is still known (pwsh.dll above is pwsh.exe's)
+    ".net host", "bsdtar.exe", "mavinject64.exe", "rasdlui.exe",
+    "register-cimprovider2.exe", "wlrmndr.exe",
     # LOLBAS "Execute" / "AWL Bypass": Windows and .NET Framework
     "addinutil.exe", "applaunch.exe", "aspnet_compiler.exe", "at.exe", "atbroker.exe",
     "bash.exe", "bitsadmin.exe", "certoc.exe", "change.exe", "cmstp.exe", "conhost.exe",

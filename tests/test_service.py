@@ -102,9 +102,7 @@ def test_run_scan_enable_defender_threads_scanner(tmp_path, monkeypatch):
     from spyscan.enrich import defender as _defender
     from spyscan.enrich import signature as _sig
     # keep the real signer from shelling out to PowerShell for the candidate's path
-    monkeypatch.setattr(_sig, "authenticode",
-                        lambda p: {"signed": None, "verified": None,
-                                   "trusted_ms": False, "signer": ""})
+    monkeypatch.setattr(_sig, "authenticode_many", lambda paths: {})
     seen = {"n": 0}
 
     def fake_scan(path):

@@ -284,11 +284,10 @@ async function doScan(route = "/api/scan") {
     const withDefender = document.getElementById("defenderToggle")?.checked;
     const { ok, status, data } = await postJSON(route + (withDefender ? "?defender=1" : ""));
     if (!ok || data.ok === false) {
-      const msg = data && data.error ? data.error : `scan failed (HTTP ${status})`;
-      scanHint.textContent = msg.includes("baseline")
+      setScanning(false);              // first: it resets the hint line
+      scanHint.textContent = status === 409
         ? "No baseline yet - set a baseline first (panel below)."
-        : "Scan failed: " + msg;
-      setScanning(false);
+        : "Scan failed: " + (data && data.error ? data.error : `HTTP ${status}`);
       return;
     }
     showVerdict(data.summary);

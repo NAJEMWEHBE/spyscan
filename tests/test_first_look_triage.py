@@ -113,7 +113,8 @@ def _facts(ctx):
 
 
 def test_run_triage_needs_no_baseline_and_writes_the_report(tmp_path, monkeypatch):
-    monkeypatch.setattr("spyscan.pipeline._default_signer", lambda p: dict(UNSIGNED))
+    monkeypatch.setattr("spyscan.pipeline._check_signatures",
+                        lambda paths: {p: dict(UNSIGNED) for p in paths})
     res = service.run_triage(tmp_path, collect=_facts, log=lambda *a: None)
     assert res["meta"]["mode"] == "first look (no baseline)"
     assert res["summary"]["review"] == 1
@@ -126,7 +127,8 @@ def test_run_triage_needs_no_baseline_and_writes_the_report(tmp_path, monkeypatc
 def test_cli_triage_prints_actionable_findings(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(service, "ROOT", tmp_path)
     monkeypatch.setattr(cli, "_collect_all", _facts)
-    monkeypatch.setattr("spyscan.pipeline._default_signer", lambda p: dict(UNSIGNED))
+    monkeypatch.setattr("spyscan.pipeline._check_signatures",
+                        lambda paths: {p: dict(UNSIGNED) for p in paths})
     assert cli.main(["triage"]) == 0
     out = capsys.readouterr().out
     assert "first look" in out and "service: helper" in out
@@ -135,7 +137,8 @@ def test_cli_triage_prints_actionable_findings(tmp_path, monkeypatch, capsys):
 def test_app_triage_route(tmp_path, monkeypatch):
     from spyscan.app import server
     monkeypatch.setattr(service, "collect_all", lambda ctx, log=print: _facts(ctx))
-    monkeypatch.setattr("spyscan.pipeline._default_signer", lambda p: dict(UNSIGNED))
+    monkeypatch.setattr("spyscan.pipeline._check_signatures",
+                        lambda paths: {p: dict(UNSIGNED) for p in paths})
     app = server.create_app(root=tmp_path, db=tmp_path / "b.db")
     c = app.test_client()
     c.environ_base["HTTP_X_SPYSCAN_TOKEN"] = app.config["SPYSCAN_TOKEN"]

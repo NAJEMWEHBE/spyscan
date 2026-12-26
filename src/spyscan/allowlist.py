@@ -102,8 +102,8 @@ def _win_path(path: str) -> str | None:
     prefixes folded, trailing dots dropped from every folder and trailing dots
     and spaces from the file name (as Win32 does), ``::$DATA`` dropped. None
     when it cannot be read with confidence: a ``..`` or dots-only component, a
-    stream name, a wildcard or quote. Never raises."""
-    s = expand_path(path).strip().replace("/", "\\")
+    stream name, a wildcard or quote, a look-alike space. Never raises."""
+    s = expand_path(path).strip(" \t\r\n").replace("/", "\\")
     low = s.lower()
     for prefix in ("\\\\?\\", "\\??\\", "\\\\.\\"):
         if low.startswith(prefix):
@@ -113,7 +113,7 @@ def _win_path(path: str) -> str | None:
         s = _system_root() + s[len("\\systemroot"):]
     elif s.lower().startswith("system32\\"):            # driver ImagePath style
         s = ntpath.join(_system_root(), s)
-    if not s or any(ch in _BAD_PATH_CHARS for ch in s):
+    if not s or any(ch in _BAD_PATH_CHARS or (ch.isspace() and ch != " ") for ch in s):
         return None
     parts = s.split("\\")
     for i, part in enumerate(parts):
@@ -176,20 +176,25 @@ def _cut_is_sure(cut: CommandCut) -> bool:
     """True when the program of ``cut`` is the file Windows starts: an exact
     cut, or an unquoted path with a space whose shorter prefixes Windows tries
     first (``C:\\Program.exe``, ``C:\\Program Files\\Common.exe``) could only
-    be planted by an administrator: in the system drive's root or a protected
-    folder."""
+    be planted by an administrator: in the system drive's root, in a protected
+    folder, or as ``C:\\ProgramData\\Microsoft\\Windows.exe`` (Windows lets
+    ordinary users only read that folder), which the unquoted commands of
+    Defender's own tasks try before ``...\\Windows Defender\\Platform``."""
     if cut.exact:
         return True
     if not cut.skipped:
         return False
     drive = os.environ.get("SystemDrive") or ntpath.splitdrive(_system_root())[0] or "C:"
     drive_root = drive.rstrip("\\").lower() + "\\"
+    defender_parent = ntpath.normpath(ntpath.join(
+        os.environ.get("ProgramData") or "C:\\ProgramData", "Microsoft")).lower()
     for prefix in cut.skipped:
         tried = _win_path(prefix + ".exe")
         if tried is None or "\\" not in tried:
             return False
-        in_root = ntpath.dirname(tried).lower().rstrip("\\") + "\\" == drive_root
-        if not in_root and not _in_system_folders(tried):
+        folder = ntpath.dirname(tried).lower().rstrip("\\")
+        if (folder + "\\" != drive_root and folder != defender_parent
+                and not _in_system_folders(tried)):
             return False
     return True
 
@@ -253,7 +258,7 @@ def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], Comman
     protected folders), else None. ``hosts`` is every launch that runs a script/proxy
     host, with the host's names; a launch whose program cannot be read is
     listed with None (it may be one)."""
-    image, exact, _commands, launches = _command_view(attrs)
+    image, exact, commands, launches = _command_view(attrs)
     target = str(attrs.get("signed_image") or "").strip() or image
     path = _win_path(target) if target else ""
     image_path = _win_path(image) if image else ""
@@ -268,12 +273,16 @@ def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], Comman
              _exe_name(path or ""), _exe_name(image_path or "")} - {""}
     image_host = _is_host(names)
     hosts: list[tuple[set[str], CommandCut | None]] = []
-    for cut in launches:
+    for command, cut in zip(commands, launches):
         lpath = _win_path(cut.program) if cut.program else ""
         if lpath is None:
             hosts.append((names, None))
             continue
         lnames = {_exe_name(lpath)} - {""}
+        if image_host and not lnames <= names:
+            # the command does not start with the host's name (a WMI consumer
+            # names it apart, in ExecutablePath), so all of it is arguments
+            cut = CommandCut(cut.program, command.strip(), cut.exact, cut.skipped)
         if image_host or _is_host(lnames):
             hosts.append((names | lnames, cut))
     return refusal, hosts

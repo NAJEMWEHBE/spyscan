@@ -40,3 +40,19 @@ def test_app_answers_with_the_reason(tmp_path, monkeypatch, route, func, err):
     d = r.get_json()
     assert r.status_code == 500 and d["ok"] is False
     assert str(tmp_path) in d["error"] and str(err) in d["error"]
+
+
+def test_the_advice_fits_the_fault(tmp_path):
+    folder = [service.storage_error(e, tmp_path) for e in ERRORS]
+    assert all("folder you can write to" in m for m in folder)
+    damaged = service.storage_error(sqlite3.DatabaseError("file is not a database"), tmp_path)
+    assert "baseline.db is damaged" in damaged and "folder you can write to" not in damaged
+    other = service.storage_error(OSError(28, "No space left on device"), tmp_path)
+    assert "No space left" in other and "folder you can write to" not in other
+
+
+def test_a_damaged_baseline_is_named_by_a_real_scan(tmp_path, monkeypatch, capsys):
+    (tmp_path / "baseline.db").write_bytes(b"not a database at all, just some text" * 20)
+    monkeypatch.setattr(service, "ROOT", tmp_path)
+    assert cli.main(["scan"]) == 1
+    assert "baseline.db is damaged" in capsys.readouterr().err
