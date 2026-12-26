@@ -1,6 +1,7 @@
 """However an entry spells a script host, and whatever kind of entry it is, a first
 look shows what the host is handed. A command nobody can read is shown too: 'INFO,
 its command line cannot be read' is a line the user never sees."""
+import ntpath
 import os
 
 import pytest
@@ -61,6 +62,38 @@ def test_a_microsoft_program_whose_command_cannot_be_read_is_shown(windows):
         found = _look(fact, lambda p: dict(MS), first_look=True)
         assert found.bucket == Bucket.REVIEW
         assert "cannot be read" in " ".join(found.reasons)
+
+
+@pytest.mark.parametrize("state", ["held open", "cannot be opened", "unsigned", "microsoft"])
+@pytest.mark.parametrize("ext", ["", ".exe"])
+@pytest.mark.parametrize("host,args", [
+    ("cmd", "/c \\ProgramData\\n1.bat"), ("cmd", "/c \\ProgramData\\n1\\cmd.exe"),
+    ("wscript", "\\Users\\Public\\n1.vbs"), ("rundll32", "\\\\srv\\share\\n1.dll,Go"),
+    ("WindowsPowerShell\\v1.0\\powershell", "-w hidden -enc AAAA")])
+def test_a_file_in_the_way_hides_nothing(windows, monkeypatch, host, args, ext, state):
+    # the whole command can be read as one path, and somebody put a file there
+    command = f"{windows}\\{host}{ext} {args}"
+    program = f"{windows}\\{host}.exe"
+    real = os.stat
+
+    def in_the_way(p):
+        return ntpath.normpath(str(p)).lower() == ntpath.normpath(command).lower()
+
+    def stat(p, *a, **k):
+        if not in_the_way(p):
+            return real(p, *a, **k)
+        if state == "cannot be opened":
+            raise OSError(22, "the name of the file cannot be resolved", str(p), 1921)
+        return real(program, *a, **k)
+    facts = _facts(command) + _named_apart("", command) + _named_apart(program, command)
+    before = [_look(f, lambda p: dict(MS), first_look=True).score for f in facts]
+    monkeypatch.setattr(os, "stat", stat)
+    assert len(signature.program_files(command)) == 2
+    other = {"held open": SILENT, "unsigned": UNSIGNED, "microsoft": MS}.get(state, UNKNOWN)
+    for fact, was in zip(facts, before):
+        found = _look(fact, lambda p: dict(other if in_the_way(p) else MS), first_look=True)
+        assert found.fact.attrs.get("script_payload"), (fact.collector, fact.kind, found.reasons)
+        assert found.bucket == Bucket.REVIEW and found.score >= was
 
 
 def _boxed(tmp_path, beside):

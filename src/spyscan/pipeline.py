@@ -436,12 +436,12 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                     pass
                 if a.get("defender_hit"):
                     break                   # one bad file is enough
-        # now that the file is known, so is where its arguments begin, also when
-        # its signature gave no answer
-        if a.get("first_look"):
-            a.pop("script_payload", None)
-            if _script_payload({**a, "signed_image": a.get("signed_image") or path}):
-                a["script_payload"] = True
+        # now that the files are known, so is where the arguments can begin: every
+        # file the command can start has a say, and a payload once seen stays seen,
+        # so a file put in the way can add to what is shown but never hide it
+        if a.get("first_look") and any(
+                _script_payload({**a, "signed_image": p}) for p in some):
+            a["script_payload"] = True
         # re-apply the allowlist: enrichment may have resolved a signer/sha that
         # now matches a signer/hash rule (path_globs already matched in pass 1).
         _apply_allowlist(a, fd.fact.entity_key, allowlist, fd.fact.observed, fd.fact.kind)
