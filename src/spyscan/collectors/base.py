@@ -33,9 +33,7 @@ def expand_path(text: str) -> str:
         value = os.environ.get(s[start + 1:end]) if end > start + 1 else None
         if value is None:
             out.append(s[pos:end])          # the closing % may open the next name
-            pos = end if end > start + 1 else end + 1
-            if pos > end:
-                out.append("%")
+            pos = end
         else:
             out.append(s[pos:start] + value)
             pos = end + 1
@@ -104,6 +102,19 @@ def _runs_other_code(word: str) -> bool:
         os.path.splitext(name)[1] in SCRIPT_EXTENSIONS
 
 
+# What cannot continue a folder name that a blank interrupts: a second drive, a
+# quote, a variable, or a word that starts like an option or a rooted path.
+_NEW_ARGUMENT_RE = re.compile(r'[:"%]|[ \t][-/][^ \t]|[ \t]\\')
+
+
+def _is_folder_name(first: str, rest: str) -> bool:
+    """True when ``rest`` reads as the remainder of a path that ``first`` begins:
+    ``C:\\Apps\\Update`` + `` Manager\\a.exe``. The word before the blank is then part
+    of a folder name, not the host program it happens to be called after."""
+    return ("\\" in first and "\\" in rest and not first.lower().endswith(".exe")
+            and not _NEW_ARGUMENT_RE.search(rest))
+
+
 def exe_from_command(cmd: str) -> str:
     """Best-effort image path out of a launch command (Run value, service
     PathName, task action).
@@ -112,7 +123,10 @@ def exe_from_command(cmd: str) -> str:
     ``C:\\Windows\\system32\\userinit.exe,`` -> ``C:\\Windows\\system32\\userinit.exe``
     ``rundll32.exe foo,Bar``                 -> ``rundll32.exe``
     ``cmd /c C:\\ProgramData\\x.exe``         -> ``cmd`` (the host, not its argument)
-    Returns "" for an empty command. Never raises.
+    ``C:\\Apps\\Update Manager\\a.exe``        -> the whole path, not ``C:\\Apps\\Update``
+    Returns "" for an empty command. Never raises. This reads the text only, for
+    labels and identity; which file is checked is decided on the disk
+    (enrich.signature.program_files).
     """
     c = (cmd or "").strip(" \t\r\n")
     if not c:
@@ -121,9 +135,9 @@ def exe_from_command(cmd: str) -> str:
         end = c.find('"', 1)
         return c[1:end] if end > 0 else c[1:]
     first = re.split(r"[ \t]", c, maxsplit=1)[0]
-    if _runs_other_code(first):
-        return first
     m = _EXE_END_RE.search(c)
+    if _runs_other_code(first) and not (m and _is_folder_name(first, c[len(first):m.end()])):
+        return first
     return c[:m.end()] if m else first
 
 

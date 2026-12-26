@@ -48,7 +48,9 @@ _MS_SIGNER_CNS = frozenset({
     "microsoft windows publisher",
     "microsoft windows early launch anti-malware publisher",
 })
-_CN_RE = re.compile(r'(?:^|,)\s*CN\s*=\s*("?)([^,"]+)\1', re.IGNORECASE)
+# One NAME=value part of an X.500 subject. A quoted value is read whole: a company
+# called "x, CN=Microsoft Windows" is one value, not a second name.
+_SUBJECT_PART_RE = re.compile(r'(?:^|,)\s*([\w.]+)\s*=\s*("(?:[^"]|"")*"|[^,"]*)')
 
 # Folders under the Windows folder that ordinary users can write to (published
 # AppLocker-bypass folder lists). A Microsoft binary copied there is not in a
@@ -88,9 +90,9 @@ def is_microsoft_signer(signer: str) -> bool:
     """True if a signer string ('Microsoft Windows' or a full X.500 subject
     'CN=Microsoft Windows, O=...') names one of Microsoft's own signing certs."""
     s = str(signer or "").strip()
-    m = _CN_RE.search(s)
-    cn = m.group(2) if m else s
-    return cn.strip().lower() in _MS_SIGNER_CNS
+    parts = _SUBJECT_PART_RE.findall(s)
+    cn = next((value for name, value in parts if name.upper() == "CN"), "" if parts else s)
+    return cn.strip().strip('"').strip().lower() in _MS_SIGNER_CNS
 
 
 def _system_root() -> str:

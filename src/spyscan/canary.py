@@ -23,6 +23,7 @@ All I/O is parameterised (targets, state_path, now) so the module is unit
 -testable without touching real user directories or the wall clock.
 """
 from __future__ import annotations
+import contextlib
 import hashlib
 import json
 import os
@@ -184,7 +185,8 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
 
     The list is saved before anything is planted, so a folder that cannot be
     written to raises with no decoy on disk; if the save after planting fails,
-    the new decoys are removed again. A decoy is never left untracked.
+    the new decoys are removed again. One that is in use then goes on the list
+    after all, or, if even that cannot be saved, is named in the error.
 
     Returns a summary dict: {planted, state_path, canaries:[paths...], skipped}.
     """
@@ -213,22 +215,44 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
                 skipped.append(str(dest) + (" (already a decoy)"
                                             if str(dest).lower() in tracked else ""))
                 continue
-            body = _bait_for(_kind_of(nm), rng)
+            body = _bait_for(_kind_of(nm), rng).replace("\n", os.linesep).encode("utf-8")
             try:
-                dest.write_text(body, encoding="utf-8")
+                fh = dest.open("xb")          # x: never a file that appeared meanwhile
+            except Exception:
+                skipped.append(str(dest) + " (write failed)")
+                continue
+            try:
+                with fh:
+                    fh.write(body)
                 # _record hashes then pins mtime/atime to `now`, giving check()
                 # a stable baseline independent of filesystem-clock skew.
                 records.append(_record(dest, now))
             except Exception:
                 skipped.append(str(dest) + " (write failed)")
+                try:
+                    dest.unlink()
+                except OSError:               # still there: keep it on the list
+                    records.append({"path": str(dest), "planted_at": now, "size": len(body),
+                                    "sha256": hashlib.sha256(body).hexdigest(),
+                                    "mtime": now, "atime": now})
 
     state = {"canaries": list(previous) + records, "deployed_at": now,
              "atime_note": ATIME_NOTE}
     try:
         _save_state(state_path, state)
-    except OSError:
+    except OSError as e:
+        left = []
         for r in records:
-            Path(r["path"]).unlink(missing_ok=True)
+            try:
+                Path(r["path"]).unlink(missing_ok=True)
+            except OSError:
+                left.append(r)
+        if left:
+            try:
+                _save_state(state_path, {**before, "canaries": list(previous) + left})
+            except OSError:
+                raise OSError(f"{e}. These decoys are in use and not on the list, so delete them "
+                              f"yourself: {', '.join(r['path'] for r in left)}") from e
         raise
 
     return {"planted": len(records),
@@ -249,10 +273,17 @@ class DamagedStateError(OSError):
 
 def _load_state_strict(state_path: Path) -> dict:
     """The state, {} when there is no state file, DamagedStateError when there
-    is one that cannot be read."""
-    if not Path(state_path).exists():
+    is one that makes no sense, another OSError when it cannot be opened."""
+    try:
+        data = _parse_state(Path(state_path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    data = _load_state(state_path)
+    except OSError as e:
+        # held or not permitted: the list itself may be fine, so never "delete it"
+        raise OSError(f"the decoy list {state_path} could not be read ({e.strerror or e}). "
+                      "Close the program that is using it, then try again") from e
+    except ValueError:
+        data = None
     if data is None:
         raise DamagedStateError(state_path)
     return data
@@ -266,18 +297,30 @@ def _save_state(state_path: Path, state: dict) -> None:
         tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
         os.replace(tmp, state_path)
     except OSError:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
         raise
+
+
+def _parse_state(text: str) -> dict | None:
+    """The state a file holds, or None when a row lacks what check() and clear()
+    read. ValueError when it is not JSON at all."""
+    def usable(rec) -> bool:
+        return (isinstance(rec, dict) and isinstance(rec.get("path"), str) and bool(rec["path"])
+                and isinstance(rec.get("sha256"), str)
+                and all(isinstance(rec.get(k), (int, float)) for k in ("size", "mtime", "atime")))
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("canaries") or []
+    return data if isinstance(rows, list) and all(map(usable, rows)) else None
 
 
 def _load_state(state_path: Path) -> dict | None:
     try:
-        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        return _parse_state(Path(state_path).read_text(encoding="utf-8"))
     except Exception:
         return None
-    if not isinstance(data, dict):
-        return None
-    return data
 
 
 def tracked_paths(state_path: Path | None = None) -> list[str]:
@@ -381,11 +424,14 @@ def clear(state_path: Path | None = None) -> dict:
         for rec in data["canaries"]:
             p = Path(rec["path"])
             try:
-                if p.exists():
-                    p.unlink()
-                    removed.append(str(p))
-                else:
+                p.unlink()
+                removed.append(str(p))
+            except FileNotFoundError:
+                # gone only if its disk is there: an unplugged one brings it back
+                if os.path.exists(p.anchor or "."):
                     missing.append(str(p))
+                else:
+                    failed.append(rec)
             except Exception:
                 failed.append(rec)
     if failed:

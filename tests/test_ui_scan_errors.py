@@ -53,3 +53,15 @@ def test_a_failed_scan_says_why_and_the_button_works_again(route):
 def test_a_scan_without_a_baseline_says_to_set_one():
     got = _scan("/api/scan", 409, "no baseline yet - run a baseline first")
     assert got["hint"].startswith("No baseline yet")
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node to run app.js")
+@pytest.mark.parametrize("unchecked,said", [(0, False), (1, True), (3, True)])
+def test_the_verdict_says_what_stayed_unchecked(unchecked, said):
+    script = HARNESS[:HARNESS.index("ctx.route")] + (
+        "vm.runInContext('showVerdict({alert: 0, review: 0, info: 5, unchecked: ' + route + '})', ctx);"
+        "console.log(JSON.stringify(get('verdictSub').textContent));")
+    out = subprocess.run([NODE, "-e", script, str(APP_JS), str(unchecked), "0", ""],
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert ("gave no answer to the signature check" in json.loads(out.stdout)) is said

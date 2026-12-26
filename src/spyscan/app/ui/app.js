@@ -231,6 +231,11 @@ function showVerdict(summary) {
     title = "No high-risk findings";
     sub = "Device likely clean - but a clean result is not proof (see limits).";
   }
+  if (summary.unchecked > 0) {
+    const n = summary.unchecked;
+    sub += ` ${n} entr${n === 1 ? "y" : "ies"} gave no answer to the signature check ` +
+           `and stay${n === 1 ? "s" : ""} unchecked: see the HTML report.`;
+  }
   verdict.className = "verdict " + bucket;
   verdictIcon.textContent = icon;
   verdictTitle.textContent = title;

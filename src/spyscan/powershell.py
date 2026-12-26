@@ -45,11 +45,14 @@ def _env() -> dict[str, str]:
     return env
 
 
-def run(script: str, data=None, *, timeout: float = 60) -> bytes:
+def run(script: str, data=None, *, timeout: float = 60, partial: bool = False) -> bytes:
     """Run ``script`` (constant text) with ``data`` available as ``$data``.
 
     Returns stdout bytes (UTF-8), or b"" on any failure (PowerShell missing,
     timeout). Never raises: every caller treats empty output as 'no signal'.
+    ``partial`` also returns what was printed before a timeout, for a caller that
+    can tell which answers are missing (half a list of services must not read as
+    services that were removed).
     """
     try:
         out = subprocess.run(
@@ -57,5 +60,7 @@ def run(script: str, data=None, *, timeout: float = 60) -> bytes:
             input=encode_data(data), capture_output=True, timeout=timeout,
             creationflags=NO_WINDOW, env=_env())
         return out.stdout or b""
+    except subprocess.TimeoutExpired as e:
+        return (e.output or b"") if partial else b""
     except Exception:
         return b""

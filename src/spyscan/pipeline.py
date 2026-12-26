@@ -2,7 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
-from spyscan.collectors.base import split_command
+from spyscan.collectors.base import exe_from_command, split_command
 from spyscan.finding import Finding
 from spyscan.diff import diff_facts
 from spyscan.score import score_fact, no_resolvable_parent
@@ -72,13 +72,13 @@ def _procname_for(f: Fact) -> str:
 
 
 def _check_signatures(paths: list[str]) -> dict[str, dict]:
-    """The real signature check, for every path at once. Never raises: a path
-    left out of the answer is unknown (not unsigned) to the caller, so a failed
-    check can neither crash the scan nor score a file as unsigned."""
+    """The real signature check, for every path at once. Never raises: a check
+    that fails as a whole leaves every path UNANSWERED, which is unknown (not
+    unsigned) to the scoring and is shown to the user."""
     try:
         return _signature.authenticode_many(paths)
     except Exception:
-        return {}
+        return {p: {"signed": None, "status": _signature.UNANSWERED} for p in paths}
 
 
 def _exe_path_for(f: Fact) -> str:
@@ -93,6 +93,48 @@ def _exe_path_for(f: Fact) -> str:
     if f.kind == "service":
         return split_command(image_path_of(f.attrs)).program
     return image_path_of(f.attrs)
+
+
+def _files_for(f: Fact) -> list[str]:
+    """The file(s) to check for a fact: those its command can start on this disk
+    (signature.program_files), else its image path as it is ('' if none).
+
+    Only an unquoted command is ambiguous, so this asks for the whole command
+    where the collector has one: a task, a service, a Run or Winlogon value. A
+    Startup shortcut names its target apart from the arguments, exactly."""
+    a = f.attrs
+    if f.kind == "scheduled_task":
+        command = str(a.get("task_to_run") or "")
+    elif f.kind == "service":
+        command = image_path_of(a)
+    elif f.kind == "autostart" and a.get("source") == "native" and "shortcut" not in a \
+            and exe_from_command(str(a.get("launch_string") or "")) == a.get("image_path"):
+        command = str(a["launch_string"])
+    else:
+        command = ""
+    files = _signature.program_files(command)
+    if files:
+        return files
+    # %windir%\\... and bare 'rundll32.exe' -> the real file, so the hash and
+    # Defender see the same file the signer does (audit #10)
+    path = _exe_path_for(f)
+    return [_signature.resolve_image(path) or path]
+
+
+def _worst(files: list[str], signer) -> tuple[str, dict]:
+    """(file, its verdict) for the least trusted of ``files``: an unsigned one,
+    else one nobody could judge, else the first."""
+    verdicts = []
+    for path in files:
+        try:
+            verdicts.append((path, signer(path) or {}))
+        except Exception:
+            verdicts.append((path, {}))      # unknown -- never crash the scan
+    for signed in (False, None):
+        for path, sig in verdicts:
+            if sig.get("signed") is signed:
+                return path, sig
+    return verdicts[0]
 
 
 def _is_enrich_candidate(finding: "Finding") -> bool:
@@ -303,24 +345,25 @@ def build_findings(baseline: list[Fact], current: list[Fact],
             f"skipping {skipped} (raise max_enrich to enrich more)")
         candidates = candidates[:max_enrich]
 
-    # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
-    # Defender see the same file the signer does (audit #10)
-    paths = [_signature.resolve_image(p) or p
-             for p in (_exe_path_for(fd.fact) for fd in candidates)]
+    files = [_files_for(fd.fact) for fd in candidates]
     if signer is None:
-        checked = _check_signatures(sorted(set(paths) - {""}))
+        checked = _check_signatures(sorted({p for some in files for p in some} - {""}))
         signer = lambda p: checked.get(p) or {}
+    unanswered: set[str] = set()
     built_names: dict[str, str] = {}     # path -> OriginalFilename (svchost.exe: 200 services)
 
     # Defender is opt-in AND heavy (per-file MpCmdRun ~2 min), so it is capped hard
     # at defender_max -- the most-suspicious candidates first (list is score-desc).
     defender_used = defender_skipped = 0
-    for fd, path in zip(candidates, paths):
-        if not path:
+    for fd, some in zip(candidates, files):
+        if not some[0]:
             continue
         a = fd.fact.attrs
+        path, sig = _worst(some, signer)
         try:
-            sig = signer(path)
+            if sig.get("status") == _signature.UNANSWERED:
+                a["signature_unanswered"] = True
+                unanswered.add(path)
             # A determinate probe (signed is True/False) replaces the cheap autoruns
             # signal. An UNKNOWN probe (signed is None: timeout/error) must NOT clobber
             # an existing determinate signal to None -- e.g. an autoruns '(Not verified)'
@@ -372,6 +415,9 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         r = score_fact(fd.fact)
         fd.score, fd.bucket, fd.reasons = r["score"], r["bucket"], r["reasons"]
 
+    if unanswered:
+        log(f"  [signature] {len(unanswered)} file{'' if len(unanswered) == 1 else 's'} "
+            f"gave no answer: {'; '.join(sorted(unanswered)[:10])}")
     if defender_skipped:
         log(f"  [defender] scanned {defender_used} file(s) (cap {defender_max}); "
             f"skipped {defender_skipped} still-suspicious file(s) -- raise defender_max "

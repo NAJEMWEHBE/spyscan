@@ -41,7 +41,8 @@ def test_run_scan_returns_dict_with_summary_and_writes_files(tmp_path):
                            "report_html_path", "report_json_path"}
     assert set(result["meta"]) == {"host", "when"}
     s = result["summary"]
-    assert set(s) == {"alert", "review", "info", "allowlisted", "total"}
+    assert set(s) == {"alert", "review", "info", "allowlisted", "unchecked",
+                      "total"}
 
     # counts: 31 total facts; the temp-unsigned proc is ALERT/REVIEW, the 30
     # loopback conns are INFO (score 0)

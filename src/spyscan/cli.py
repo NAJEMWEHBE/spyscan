@@ -39,6 +39,13 @@ def _print_result(result):
     s = result["summary"]
     print(f"findings: {s['total']}  ALERT: {s['alert']}  "
           f"REVIEW: {s['review']}  allowlisted: {s['allowlisted']}")
+    if s.get("unchecked"):
+        n = s["unchecked"]
+        print(f"  WARNING: {n} entr{'y' if n == 1 else 'ies'} gave no answer to the signature "
+              "check and stay unchecked:")
+        for f in findings:
+            if f.fact.attrs.get("signature_unanswered"):
+                print(f"    {f.fact.label}")
     # Surface the actionable set (bucket owns 'which buckets we show'); findings
     # are already score-desc, so ALERT rows (>=8) precede REVIEW rows (4-7). The
     # bucket labels itself, so a new actionable bucket needs no change here.

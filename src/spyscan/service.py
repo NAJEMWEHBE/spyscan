@@ -57,8 +57,13 @@ def storage_error(err: Exception, root: Path | None = None) -> str:
     if isinstance(err, sqlite3.DatabaseError) and not isinstance(err, sqlite3.OperationalError):
         return (f"baseline.db is damaged ({err}). Delete {folder / 'baseline.db'} and set a "
                 "new baseline on a machine you trust.")
-    advice = (" Run it from a folder you can write to, such as one inside Documents."
-              if isinstance(err, (PermissionError, sqlite3.OperationalError)) else "")
+    if isinstance(err, sqlite3.OperationalError) and "locked" in str(err):
+        advice = " Close the other program that is using it, then try again."
+    elif isinstance(err, (PermissionError, sqlite3.OperationalError)):
+        advice = (" Close any program that is using it, or run it from a folder you can write to, "
+                  "such as one inside Documents.")
+    else:
+        advice = ""
     return f"could not read or write its files in {folder}: {err}.{advice}"
 
 
@@ -165,8 +170,9 @@ def _summary(findings: list[Finding]) -> dict:
     review = sum(1 for f in findings if f.bucket == Bucket.REVIEW)
     info = sum(1 for f in findings if f.bucket == Bucket.INFO)
     allowlisted = sum(1 for f in findings if f.fact.attrs.get("allowlisted"))
+    unchecked = sum(1 for f in findings if f.fact.attrs.get("signature_unanswered"))
     return {"alert": alert, "review": review, "info": info,
-            "allowlisted": allowlisted, "total": len(findings)}
+            "allowlisted": allowlisted, "unchecked": unchecked, "total": len(findings)}
 
 
 def _live_dns():
@@ -185,7 +191,7 @@ def run_scan(root: Path | None = None, db: Path | None = None, *,
     Returns:
       {
         "meta": {"host", "when"},
-        "summary": {"alert","review","info","allowlisted","total"},
+        "summary": {"alert","review","info","allowlisted","unchecked","total"},
         "findings": [...ALL findings, every bucket...],
         "report_html_path": str,
         "report_json_path": str,

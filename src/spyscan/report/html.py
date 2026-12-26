@@ -51,6 +51,12 @@ def render_html(findings: list[Finding], meta: dict) -> str:
                  f"{'' if info_count == 1 else 's'} not shown "
                  f"(benign / below review threshold).</p>") if info_count else ""
 
+    held = [str(f.fact.label) for f in findings if f.fact.attrs.get("signature_unanswered")]
+    held_note = (f"<div class='v REVIEW'>{len(held)} entr{'y' if len(held) == 1 else 'ies'} "
+                 "gave no answer to the signature check and stay unchecked: "
+                 f"{escape('; '.join(held[:50]))}{' ...' if len(held) > 50 else ''}</div>"
+                 ) if held else ""
+
     foot = ("This is a usermode scanner/triage tool - <b>not a kernel EDR</b>. "
             "It can miss kernel-hidden or zero-click implants. A clean result is "
             "<b>not</b> proof the device is clean. Local-only; no data left this machine.")
@@ -61,5 +67,5 @@ def render_html(findings: list[Finding], meta: dict) -> str:
             + (f" - <b>{escape(str(meta['mode']))}</b>" if meta.get("mode") else "")
             + "</div>"
             f"<div class='v {vb}'>{vb}: {escape(vmsg)}</div>"
-            f"{table}{info_note}"
+            f"{held_note}{table}{info_note}"
             f"<p class='foot'>{foot}</p>")
