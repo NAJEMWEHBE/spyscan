@@ -7,7 +7,7 @@ import time
 
 from spyscan import powershell
 from spyscan.allowlist import is_microsoft_signer
-from spyscan.collectors.base import expand_path
+from spyscan.collectors.base import expand_path, plain_path
 
 # Statuses that say nothing about the FILE's signature: the probe could not read
 # it ('' = file missing / PowerShell printed only the separator) or cannot judge
@@ -46,7 +46,7 @@ def resolve_image(path: str) -> str:
     not stand in for the real one).
     """
     # blanks only: a no-break space is part of a file name, not padding around it
-    p = expand_path(str(path or "").strip(" \t\r\n").strip('"'))
+    p = plain_path(expand_path(str(path or "").strip(" \t\r\n").strip('"')))
     if not p:
         return ""
     if ntpath.dirname(p):
@@ -63,10 +63,26 @@ def resolve_image(path: str) -> str:
     return ""
 
 
-# Errors that mean "no such file" (2, 3), "not a possible name" (123, 161, 206) or
-# "that is not a folder" (267). Any other one leaves open that a file is there.
-_NOTHING_THERE = frozenset({2, 3, 123, 161, 206, 267})
+# Errors that mean "no such file" (2, 3) or server or share (53, 67), "not a
+# possible name" (123, 161, 206) or "that is not a folder" (267). Any other one
+# leaves open that a file is there.
+_NOTHING_THERE = frozenset({2, 3, 53, 67, 123, 161, 206, 267})
 _MAX_PATH_TRIED = 1024      # CreateProcess itself stops at 260 characters
+_MAX_SEARCH_SECONDS = 20    # a server that is away answers slowly, at every blank
+
+
+def _file_at(path: str) -> bool | None:
+    """True when a file is there, False when none is (a folder is none), None
+    when Windows will not say. Never raises."""
+    try:
+        return not stat.S_ISDIR(os.stat(path).st_mode)
+    except ValueError:                           # a NUL: no file can be called that
+        return False
+    except OSError as e:
+        if isinstance(e, (FileNotFoundError, NotADirectoryError)) or \
+                getattr(e, "winerror", None) in _NOTHING_THERE:
+            return False
+        return None
 
 
 def program_files(command: str) -> list[str]:
@@ -77,12 +93,13 @@ def program_files(command: str) -> list[str]:
     ``C:\\x\\Update``, then ``C:\\x\\Update Manager\\a.exe``, each also with ``.exe``
     added. Folders are skipped. Windows stops at the first file, but the caller
     gets them all, so a signed file put in the way cannot vouch for the others.
-    A place that cannot be looked at ends the list, itself included: what is
-    there may be what runs. Never raises.
+    A place that cannot be looked at is listed too, and the search goes on:
+    Windows walks past some of them (a junction that points at itself), so it
+    must not hide the program behind it. Never raises.
     """
-    c = expand_path(str(command or "").strip(" \t\r\n"))
+    c = plain_path(expand_path(str(command or "").strip(" \t\r\n")))
     if c.startswith('"'):
-        prefixes = [c[1:].partition('"')[0]]
+        prefixes = [plain_path(c[1:].partition('"')[0])]
     else:
         prefixes = [c[:i] for i, ch in enumerate(c[:_MAX_PATH_TRIED]) if ch in " \t"]
         prefixes += [c] if len(c) <= _MAX_PATH_TRIED else []
@@ -92,18 +109,14 @@ def program_files(command: str) -> list[str]:
         found = resolve_image(prefixes[0])       # a bare name: Windows' own search
         return [found] if found else []
     files: list[str] = []
+    started = time.monotonic()
     for prefix in prefixes:
         for p in (prefix.rstrip('"'), prefix.rstrip('"') + ".exe"):
-            try:
-                there = not stat.S_ISDIR(os.stat(p).st_mode)
-            except ValueError:                   # a NUL: no file can be called that
+            if p in files:
                 continue
-            except OSError as e:
-                if isinstance(e, (FileNotFoundError, NotADirectoryError)) or \
-                        getattr(e, "winerror", None) in _NOTHING_THERE:
-                    continue
-                return files + [p]
-            if there and p not in files:
+            if time.monotonic() - started > _MAX_SEARCH_SECONDS:
+                return files + [p]               # not looked at: cannot be vouched for
+            if _file_at(p) is not False:
                 files.append(p)
     return files
 
@@ -133,7 +146,7 @@ def authenticode(path: str) -> dict:
 def authenticode_many(paths: list[str]) -> dict[str, dict]:         # impure edge
     """The signature verdict of every path. Many files share one PowerShell start,
     which costs far more than a check, so no caller needs to leave files out.
-    A file PowerShell gave no answer for has the status UNANSWERED."""
+    A file that is there but gave no verdict has the status UNANSWERED."""
     # The path goes to PowerShell as DATA (spyscan.powershell), never as script
     # text: NTFS names may hold ' ; and the typographic quotes PowerShell also
     # treats as quotes, so interpolation is command injection in the scanner's
@@ -146,6 +159,8 @@ def authenticode_many(paths: list[str]) -> dict[str, dict]:         # impure edg
         # score the same as no probe on the signature axis).
         if target:
             named.setdefault(target, []).append(p)
+        elif ntpath.dirname(p) and _file_at(expand_path(p)) is None:
+            verdicts[p]["status"] = UNANSWERED   # there may be one: say so
     for target, asked_as in named.items():
         for p in asked_as:
             verdicts[p]["status"] = UNANSWERED
@@ -178,4 +193,7 @@ def _ask(chunk: list[str], timeout: float) -> dict[int, dict]:
             continue
         if type(i) is int and 0 <= i < len(chunk):
             answers[i] = parse_status(f"{status}|{signer}")
+            if not status.strip():
+                # the file is there but could not be opened (held by a program)
+                answers[i]["status"] = UNANSWERED
     return answers

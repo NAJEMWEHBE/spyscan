@@ -118,23 +118,32 @@ def _files_for(f: Fact) -> list[str]:
     # %windir%\\... and bare 'rundll32.exe' -> the real file, so the hash and
     # Defender see the same file the signer does (audit #10)
     path = _exe_path_for(f)
-    return [_signature.resolve_image(path) or path]
+    # nothing Windows would start ('a.exe,'): the text still names a file to check
+    return [_signature.resolve_image(path)
+            or _signature.resolve_image(exe_from_command(command)) or path]
 
 
-def _worst(files: list[str], signer) -> tuple[str, dict]:
+def _worst(files: list[str], signer) -> tuple[str, dict, list[str]]:
     """(file, its verdict) for the least trusted of ``files``: an unsigned one,
-    else one nobody could judge, else the first."""
-    verdicts = []
+    else one nobody could judge, else the first. And every file that gave no
+    answer, whichever one was chosen."""
+    verdicts: list[tuple[str, dict]] = []
     for path in files:
         try:
             verdicts.append((path, signer(path) or {}))
         except Exception:
             verdicts.append((path, {}))      # unknown -- never crash the scan
-    for signed in (False, None):
-        for path, sig in verdicts:
-            if sig.get("signed") is signed:
-                return path, sig
-    return verdicts[0]
+    silent = [p for p, sig in verdicts if sig.get("status") == _signature.UNANSWERED]
+    path, sig = next(((p, sig) for signed in (False, None) for p, sig in verdicts
+                      if sig.get("signed") is signed), verdicts[0])
+    return path, sig, silent
+
+
+def _hash_for(files: list[str], known: set[str]) -> str | None:
+    """The sha256 a known-good hash rule may match: when a command can start
+    several files, one that no rule knows speaks for all of them."""
+    hashes = [_hashing.sha256(p) for p in files]
+    return next((h for h in hashes if not h or h not in known), hashes[0])
 
 
 def _is_enrich_candidate(finding: "Finding") -> bool:
@@ -359,11 +368,11 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         if not some[0]:
             continue
         a = fd.fact.attrs
-        path, sig = _worst(some, signer)
+        path, sig, silent = _worst(some, signer)
+        if silent:
+            a["signature_unanswered"] = True
+            unanswered.update(silent)
         try:
-            if sig.get("status") == _signature.UNANSWERED:
-                a["signature_unanswered"] = True
-                unanswered.add(path)
             # A determinate probe (signed is True/False) replaces the cheap autoruns
             # signal. An UNKNOWN probe (signed is None: timeout/error) must NOT clobber
             # an existing determinate signal to None -- e.g. an autoruns '(Not verified)'
@@ -388,17 +397,19 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # known-bad hash-IOC engine was deliberately dropped, so allowlist is the
         # only consumer of sha256.
         if allowlist.sha256 and not a.get("sha256"):
-            h = _hashing.sha256(path)
+            h = _hash_for(some, allowlist.sha256)
             if h:
                 a["sha256"] = h
         # Defender: opt-in second opinion that CAN disagree with the signature (a
         # signed-but-abused binary should still be flagged), capped at defender_max
         # since each scan is ~2 min. Candidates are score-desc, so the cap keeps the
         # most-suspicious first.
-        if defender is not None:
+        for p in some if defender is not None else ():
+            if a.get("defender_hit"):
+                break                   # one bad file is enough
             if defender_used < defender_max:
                 try:
-                    dv = defender(path)
+                    dv = defender(p)
                     for k in _DEFENDER_ATTRS:
                         if k in dv:
                             a[k] = dv[k]
@@ -407,6 +418,9 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                 defender_used += 1
             else:
                 defender_skipped += 1
+        # now that the file is known, a host written without .exe shows its payload
+        if a.get("first_look") and _script_payload(a):
+            a["script_payload"] = True
         # re-apply the allowlist: enrichment may have resolved a signer/sha that
         # now matches a signer/hash rule (path_globs already matched in pass 1).
         _apply_allowlist(a, fd.fact.entity_key, allowlist, fd.fact.observed, fd.fact.kind)

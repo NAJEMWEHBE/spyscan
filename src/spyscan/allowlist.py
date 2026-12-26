@@ -27,7 +27,8 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from spyscan.facts import IMAGE_PATH_ATTRS
-from spyscan.collectors.base import CommandCut, expand_path, is_tempish, split_command
+from spyscan.collectors.base import (CommandCut, expand_path, is_tempish, plain_path,
+                                     split_command)
 from spyscan.rules.proxy_hosts import POWERSHELL_HOSTS, PROXY_HOSTS, SCRIPT_EXTENSIONS
 
 # Fact attrs that hold an on-disk image path (tested against path_globs). The ONE
@@ -91,8 +92,10 @@ def is_microsoft_signer(signer: str) -> bool:
     'CN=Microsoft Windows, O=...') names one of Microsoft's own signing certs."""
     s = str(signer or "").strip()
     parts = _SUBJECT_PART_RE.findall(s)
-    cn = next((value for name, value in parts if name.upper() == "CN"), "" if parts else s)
-    return cn.strip().strip('"').strip().lower() in _MS_SIGNER_CNS
+    cn = next((value for name, value in parts if name.upper() == "CN"), "" if parts else s).strip()
+    if len(cn) > 1 and cn[0] == cn[-1] == '"':
+        cn = cn[1:-1].replace('""', '"')        # a doubled quote is part of the name
+    return cn.strip().lower() in _MS_SIGNER_CNS
 
 
 def _system_root() -> str:
@@ -220,6 +223,36 @@ def _cut_launch(cmd: str, image: str) -> CommandCut:
     return split_command(c)
 
 
+def _cut_at_judged(cmd: str, judged: str) -> CommandCut | None:
+    """``cmd`` cut right after ``judged``, the file on the disk the signature
+    check looked at, or None when an unquoted ``cmd`` does not start with it.
+
+    The text alone cannot say where an unquoted program ends:
+    ``...\\System32\\cmd /c \\x\\evil.exe`` reads as one long path, but the file that
+    is there is cmd.exe, and the rest is what it is handed."""
+    c = plain_path(expand_path(cmd).strip(" \t\r\n"))
+    j = judged.replace("/", "\\")
+    if not j or "\\" not in j or c.startswith('"'):
+        return None
+    for spelled in (j, j[:-4] if j.lower().endswith(".exe") else ""):
+        # only the path is compared with its slashes folded: '//B' is an option
+        if spelled and c[:len(spelled)].replace("/", "\\").lower() == spelled.lower():
+            rest = c[len(spelled):].lstrip('"')
+            if not rest or rest[0] in " \t":
+                skipped = tuple(c[:i] for i, ch in enumerate(spelled) if ch in " \t")
+                return CommandCut(judged, rest.strip(), not skipped, skipped)
+    return None
+
+
+def _same_file(a: str, b: str) -> bool:
+    """True when two spellings name one file (``.exe`` may be left out)."""
+    x, y = _win_path(a), _win_path(b)
+    if x is None or y is None:
+        return False
+    x, y = (s.lower().removesuffix(".exe") for s in (x, y))
+    return x == y or ("\\" not in x and ntpath.basename(y) == x)
+
+
 def _command_view(attrs: dict) -> tuple[str, bool, list[str], list[CommandCut]]:
     """(image, exact, commands, launches): the program a fact runs, whether
     that is certain, and every command line that may hand it arguments, raw
@@ -228,10 +261,12 @@ def _command_view(attrs: dict) -> tuple[str, bool, list[str], list[CommandCut]]:
     An image a collector already parsed (``image_path``, ``exe``, ``image``) is
     taken as it is. A task holds its command in ``task_to_run`` and a service
     in ``path`` (the whole PathName): there the program is cut out of the
-    command the same way the signature probe cuts it (pipeline._exe_path_for),
-    so the floor and the signature judge the same file. An Autoruns row with
+    command at the file the signature check judged (``signed_image``), so the
+    floor and the signature judge the same file; before there is one, the text
+    is cut the way CreateProcess reads it. An Autoruns row with
     a blank Image Path is cut out of its ``launch_string``. With none of
     these the image is "": the fact names no program."""
+    judged = str(attrs.get("signed_image") or "").strip()
     image = ""
     for key in _PARSED_IMAGE_ATTRS:
         image = str(attrs.get(key) or "").strip()
@@ -245,13 +280,17 @@ def _command_view(attrs: dict) -> tuple[str, bool, list[str], list[CommandCut]]:
     if run:
         commands.append(run)
         if not image:
-            cut = split_command(run)
+            cut = _cut_at_judged(run, judged) or split_command(run)
             image, exact = cut.program, _cut_is_sure(cut)
     if not image and commands[0].strip():
-        cut = split_command(commands[0].strip())
+        cut = _cut_at_judged(commands[0], judged) or split_command(commands[0].strip())
         image, exact = cut.program, _cut_is_sure(cut)
     commands = [c for c in commands if c.strip()]
-    return image, exact, commands, [_cut_launch(c, image) for c in commands]
+    launches = [_cut_at_judged(c, judged) or _cut_launch(c, image) for c in commands]
+    if judged and image and not _same_file(image, judged) and \
+            not any(cut.program == judged for cut in launches):
+        exact = False           # the file checked is not the program read here
+    return image, exact, commands, launches
 
 
 def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], CommandCut | None]]]:

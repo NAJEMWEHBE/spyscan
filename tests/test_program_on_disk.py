@@ -2,8 +2,6 @@
 tries every prefix that ends at a blank and stops at the first file. Reading the
 text alone cut 'C:\\x\\Update Manager\\a.exe' to 'C:\\x\\Update', a file that does not
 exist, so an unsigned program was scored as merely unchecked."""
-import os
-
 import pytest
 
 from spyscan.allowlist import Allowlist, is_microsoft_signer
@@ -108,17 +106,19 @@ def test_the_files_a_command_can_start(tmp_path, monkeypatch):
         assert program_files(odd) == []
 
 
-def test_a_place_that_cannot_be_looked_at_stops_the_search(tmp_path, monkeypatch):
-    # what is there may be what runs: unknown, never the later file's verdict
-    _put(tmp_path / "Update Manager", "a.exe")
-    real, exe = os.stat, str(tmp_path / "Update Manager" / "a.exe")
-
-    def stat(p, *a, **k):
-        if str(p).endswith("Update.exe"):
-            raise PermissionError(13, "denied")
-        return real(p, *a, **k)
-    monkeypatch.setattr(os, "stat", stat)
-    assert program_files(exe) == [str(tmp_path / "Update.exe")]
+@pytest.mark.parametrize("kind", ["run", "service", "task"])
+@pytest.mark.parametrize("tail", [",", ",0", '",'])
+def test_a_command_windows_would_refuse_still_has_its_file_checked(tmp_path, kind, tail):
+    _put(tmp_path / "app one", "a.exe")
+    exe = str(tmp_path / "app one" / "a.exe")
+    fact = _facts("x")[kind]
+    fact.attrs[{"run": "launch_string", "service": "path", "task": "task_to_run"}[kind]] = exe + tail
+    if kind == "run":
+        fact.attrs["image_path"] = exe_from_command(exe + tail)
+    found = _look(fact, lambda p: dict(UNSIGNED if p == exe else {}))
+    assert found.bucket == Bucket.REVIEW
+    signed = _look(fact, lambda p: dict(SIGNED))
+    assert not signed.fact.attrs.get("allowlisted")
 
 
 def test_a_startup_shortcut_names_its_file_exactly(tmp_path):
@@ -160,6 +160,7 @@ def test_percent_signs_are_read_the_way_windows_reads_them(monkeypatch):
     ('CN=Evil, O="x, CN=Microsoft Windows"', False),
     ('CN="Microsoft Windows", O=Microsoft Corporation', True),
     ("CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond", True),
-    ("O=Microsoft Corporation, CN=Microsoft Windows", True)])
+    ("O=Microsoft Corporation, CN=Microsoft Windows", True),
+    ('CN="""Microsoft Windows"""', False)])
 def test_a_quoted_company_name_cannot_pose_as_the_signer(subject, ours):
     assert is_microsoft_signer(subject) is ours

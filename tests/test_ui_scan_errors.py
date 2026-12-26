@@ -65,3 +65,29 @@ def test_the_verdict_says_what_stayed_unchecked(unchecked, said):
                          capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert out.returncode == 0, out.stderr
     assert ("gave no answer to the signature check" in json.loads(out.stdout)) is said
+
+
+def _panel(call, reply):
+    """What the decoy panel says after ``call`` when every request gets ``reply``."""
+    script = HARNESS[:HARNESS.index("ctx.route")] + (
+        "ctx.fetch = async () => ({ ok: true, status: 200, json: async () => JSON.parse(route) });"
+        "vm.runInContext(status0, ctx).then(() =>"
+        "console.log(JSON.stringify(get('canaryStatus').textContent)));").replace(
+            "status0", "process.argv[4]")
+    out = subprocess.run([NODE, "-e", script, str(APP_JS), json.dumps(reply), "0", call],
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node to run app.js")
+def test_a_decoy_list_that_cannot_be_read_is_not_no_decoys():
+    said = _panel("refreshCanary()", {"ok": False, "error": "the decoy list X is damaged"})
+    assert "the decoy list X is damaged" in said
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node to run app.js")
+def test_clearing_names_the_decoys_that_were_not_found():
+    said = _panel("doCanaryClear()", {"ok": True, "removed": [], "missing": ["E:\\d\\b.txt"],
+                                      "failed": [], "deployed": False})
+    assert "E:\\d\\b.txt" in said and "not connected" in said

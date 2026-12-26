@@ -39,6 +39,12 @@ def expand_path(text: str) -> str:
             pos = end + 1
 
 
+def plain_path(text: str) -> str:
+    """``text`` without the kernel's ``\\??\\`` or ``\\\\?\\`` in front of a drive:
+    services and drivers may be registered that way, and PowerShell opens neither."""
+    return text[4:] if text[:4] in ("\\??\\", "\\\\?\\") and text[5:6] == ":" else text
+
+
 def is_tempish(path: str) -> bool:
     """True if ``path`` sits under a temp/AppData location (case-insensitive),
     environment variables expanded first."""

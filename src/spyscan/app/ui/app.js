@@ -105,6 +105,7 @@ async function refreshCanary() {
   let d;
   try { d = await getJSON("/api/canary/status"); }
   catch (e) { $("canaryStatus").textContent = "Could not reach the local service."; return; }
+  if (d.error) { $("canaryStatus").textContent = `The decoys cannot be checked: ${d.error}`; return; }
 
   const list = $("canaryList");
   const meta = $("canaryMeta");
@@ -181,13 +182,18 @@ async function doCanaryClear() {
   const old = btn.textContent;
   btn.textContent = "Clearing...";
   try {
-    const failed = failureMessage(await postJSON("/api/canary/clear"),
-                                  "Could not clear the decoys", "the decoys were removed");
+    const res = await postJSON("/api/canary/clear");
+    const failed = failureMessage(res, "Could not clear the decoys", "the decoys were removed");
+    const lost = (res.data && res.data.missing) || [];
     // Enabled again before the refresh: refreshCanary sets it from the real
     // state, and leaves it alone when the status cannot be read.
     btn.textContent = old; btn.disabled = false;
     await refreshCanary();
     if (failed) $("canaryStatus").textContent = failed + " Some may still be on disk.";
+    else if (lost.length) {
+      $("canaryStatus").textContent = "Cleared. Not found (deleted, or on a disk that is not " +
+        `connected) and no longer watched: ${lost.join(", ")}`;
+    }
   } catch (e) {
     btn.textContent = old; btn.disabled = false;
     $("canaryStatus").textContent = "Could not clear the decoys (local service error).";
@@ -198,6 +204,7 @@ async function doCanaryAudit() {
   let d;
   try { d = await getJSON("/api/canary/audit-setup"); }
   catch (e) { $("canaryStatus").textContent = "Could not reach the local service."; return; }
+  if (d.error) { $("canaryStatus").textContent = `The decoys cannot be checked: ${d.error}`; return; }
   if (!d.deployed) { $("canaryAudit").hidden = true; return; }
   $("canaryAuditCmds").textContent = d.commands;
   $("canaryAudit").hidden = false;

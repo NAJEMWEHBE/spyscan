@@ -130,7 +130,10 @@ def cmd_canary(args):
         for p in res["removed"]:
             print(f"  removed: {p}")
         if res["missing"]:
-            print(f"  ({len(res['missing'])} already gone)")
+            print(f"  {len(res['missing'])} not found (deleted, or on a disk that is not "
+                  "connected) and no longer watched:")
+            for p in res["missing"]:
+                print(f"    {p}")
         if res["failed"]:
             print(f"  WARNING: {len(res['failed'])} could not be removed (in use, or no "
                   "permission); still tracked, so run this again later:")

@@ -42,6 +42,7 @@ ATIME_NOTE = ("atime (last-access) is unreliable on Windows: NTFS last-access "
               "updates may be disabled or system-managed depending on config; "
               "rely on hash/mtime/size/missing")
 _ATIME_TOLERANCE_S = 2.0
+_NO_TIME = 2.0 ** 40        # later than any file time: a time that was never recorded
 
 # Decoy bait: generic and RANDOM per deploy (audit #15). Fixed names and bytes
 # would let an implant recognise spyscan's decoys and skip them, and bait in a
@@ -228,13 +229,15 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
                 # a stable baseline independent of filesystem-clock skew.
                 records.append(_record(dest, now))
             except Exception:
-                skipped.append(str(dest) + " (write failed)")
                 try:
                     dest.unlink()
-                except OSError:               # still there: keep it on the list
+                    skipped.append(str(dest) + " (write failed)")
+                except OSError:
+                    # still there: keep it on the list. Its times could not be read,
+                    # so only its size and content can trip it.
                     records.append({"path": str(dest), "planted_at": now, "size": len(body),
                                     "sha256": hashlib.sha256(body).hexdigest(),
-                                    "mtime": now, "atime": now})
+                                    "mtime": _NO_TIME, "atime": _NO_TIME})
 
     state = {"canaries": list(previous) + records, "deployed_at": now,
              "atime_note": ATIME_NOTE}
@@ -316,17 +319,11 @@ def _parse_state(text: str) -> dict | None:
     return data if isinstance(rows, list) and all(map(usable, rows)) else None
 
 
-def _load_state(state_path: Path) -> dict | None:
-    try:
-        return _parse_state(Path(state_path).read_text(encoding="utf-8"))
-    except Exception:
-        return None
-
-
 def tracked_paths(state_path: Path | None = None) -> list[str]:
-    """Paths of every decoy the state file tracks ([] when none deployed)."""
+    """Paths of every decoy the state file tracks ([] when none deployed).
+    Raises like _load_state_strict when nobody can tell."""
     state_path = Path(state_path) if state_path is not None else default_state_path()
-    data = _load_state(state_path) or {}
+    data = _load_state_strict(state_path)
     return [str(r["path"]) for r in data.get("canaries") or [] if r.get("path")]
 
 
@@ -338,12 +335,13 @@ def check(state_path: Path | None = None, now: float = 0.0) -> list[dict]:
 
     tripped is True if the file is missing OR its sha256/size/mtime changed, OR
     its atime advanced beyond a small tolerance (the atime branch is flagged as
-    unreliable on Windows -- see ATIME_NOTE). An absent/unreadable state file
-    yields an empty list (nothing deployed == nothing to check, zero noise).
+    unreliable on Windows -- see ATIME_NOTE). An absent state file yields an
+    empty list (nothing deployed == nothing to check, zero noise); one that
+    cannot be read raises (_load_state_strict): "no decoys" would be untrue.
     """
     state_path = Path(state_path) if state_path is not None else default_state_path()
-    data = _load_state(state_path)
-    if not data or not data.get("canaries"):
+    data = _load_state_strict(state_path)
+    if not data.get("canaries"):
         return []
 
     out: list[dict] = []
@@ -427,11 +425,7 @@ def clear(state_path: Path | None = None) -> dict:
                 p.unlink()
                 removed.append(str(p))
             except FileNotFoundError:
-                # gone only if its disk is there: an unplugged one brings it back
-                if os.path.exists(p.anchor or "."):
-                    missing.append(str(p))
-                else:
-                    failed.append(rec)
+                missing.append(str(p))      # or its disk is away: callers name it
             except Exception:
                 failed.append(rec)
     if failed:

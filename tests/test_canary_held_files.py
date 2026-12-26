@@ -76,11 +76,12 @@ def test_a_decoy_that_can_be_neither_recorded_nor_removed_is_tracked(tmp_path, m
         raise DENIED
     monkeypatch.setattr(canary, "_record", no_record)
     release = _hold(monkeypatch, "a.txt")
-    canary.deploy([d], state, now=1.0, names=["a.txt"])
+    res = canary.deploy([d], state, now=1.0, names=["a.txt"])
+    assert (res["planted"], res["skipped"]) == (1, [])
     assert canary.tracked_paths(state) == [str(d / "a.txt")]
     monkeypatch.setattr(canary, "_record", real)
     release()
-    assert len(canary.check(state)) == 1
+    assert [t["tripped"] for t in canary.check(state)] == [False]
     assert canary.clear(state)["removed"] == [str(d / "a.txt")]
 
 
@@ -115,23 +116,22 @@ def test_a_list_that_is_only_held_is_not_called_damaged(tmp_path, monkeypatch, a
 def test_a_list_with_unusable_rows_is_damaged_not_a_crash(tmp_path, content):
     state = tmp_path / "canary_state.json"
     state.write_text(content)
-    with pytest.raises(canary.DamagedStateError):
-        canary.clear(state)
-    assert canary.check(state) == [] and canary.tracked_paths(state) == []
+    for action in (canary.clear, canary.check, canary.tracked_paths):
+        with pytest.raises(canary.DamagedStateError):
+            action(state)
     assert state.read_text() == content
 
 
-def test_decoys_on_a_disk_that_is_away_are_not_called_gone(tmp_path, monkeypatch):
+def test_decoys_that_are_not_found_are_named(tmp_path, monkeypatch, capsys):
+    # deleted, or on a disk that is not connected: only the user can tell
+    from spyscan import cli
+    monkeypatch.setattr(service, "ROOT", tmp_path)
     state, d = tmp_path / "config" / "canary_state.json", tmp_path / "d"
-    canary.deploy([d], state, now=1.0, names=["a.txt"])
-    data = json.loads(state.read_text())
-    gone = next(f"{c}:\\" for c in "QRSTUVWXYZ" if not os.path.exists(f"{c}:\\"))
-    data["canaries"].append({**data["canaries"][0], "path": gone + "d\\b.txt"})
-    state.write_text(json.dumps(data))
-    res = canary.clear(state)
-    assert res["removed"] == [str(d / "a.txt")] and res["missing"] == []
-    assert res["failed"] == [gone + "d\\b.txt"]
-    assert canary.tracked_paths(state) == [gone + "d\\b.txt"]
+    canary.deploy([d], state, now=1.0, names=["a.txt", "b.txt"])
+    (d / "b.txt").unlink()
+    assert cli.main(["canary", "clear"]) == 0
+    said = capsys.readouterr().out
+    assert str(d / "b.txt") in said and "not connected" in said
 
 
 def test_a_decoy_that_cannot_be_looked_at_is_not_called_gone(tmp_path, monkeypatch):
@@ -147,6 +147,28 @@ def test_a_decoy_that_cannot_be_looked_at_is_not_called_gone(tmp_path, monkeypat
     monkeypatch.setattr(Path, "stat", lambda self, **k: stat(str(self), **k))
     _hold(monkeypatch, "a.txt")
     assert canary.clear(state)["failed"] == [str(d / "a.txt")]
+
+
+@pytest.mark.parametrize("damage", ["damaged", "held"])
+def test_a_list_that_cannot_be_read_is_not_no_decoys(tmp_path, monkeypatch, capsys, damage):
+    from spyscan import cli
+    monkeypatch.setattr(service, "ROOT", tmp_path)
+    state = tmp_path / "config" / "canary_state.json"
+    canary.deploy([tmp_path / "d"], state, now=1.0, names=["a.txt"])
+    if damage == "held":
+        _hold(monkeypatch, state.name, method="read_text")
+    else:
+        state.write_text('{"canaries": [{}]}')
+    for command in ("status", "audit-setup"):
+        assert cli.main(["canary", command]) == 1
+        got = capsys.readouterr()
+        assert "no canaries" not in got.out and str(state) in got.err
+    log = []
+    from spyscan.collectors.base import ScanContext
+    from spyscan.collectors.canary import CanaryCollector
+    monkeypatch.setattr(service, "COLLECTORS", [CanaryCollector()])
+    assert service.collect_all(ScanContext(root=tmp_path, now=2.0), log=log.append) == []
+    assert any("decoy list" in line for line in log)
 
 
 def test_a_held_baseline_gets_advice_that_fits(tmp_path):
