@@ -26,8 +26,10 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import random
+import tempfile
 from pathlib import Path
 
 from spyscan.resources import app_base
@@ -295,11 +297,14 @@ def _load_state_strict(state_path: Path) -> dict:
 def _save_state(state_path: Path, state: dict) -> None:
     """Write the state in one step: a failure part-way leaves the old file whole."""
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_name(state_path.name + ".tmp")
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state_path.parent,
+                                         prefix=state_path.name + ".", suffix=".tmp", delete=False)
+    tmp = Path(stream.name)
     try:
-        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        with stream:
+            json.dump(state, stream, indent=2, allow_nan=False)
         os.replace(tmp, state_path)
-    except OSError:
+    except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
@@ -308,14 +313,17 @@ def _save_state(state_path: Path, state: dict) -> None:
 def _parse_state(text: str) -> dict | None:
     """The state a file holds, or None when a row lacks what check() and clear()
     read. ValueError when it is not JSON at all."""
+    def measurement(value) -> bool:
+        return type(value) is int or (type(value) is float and math.isfinite(value))
+
     def usable(rec) -> bool:
         return (isinstance(rec, dict) and isinstance(rec.get("path"), str) and bool(rec["path"])
                 and isinstance(rec.get("sha256"), str)
-                and all(isinstance(rec.get(k), (int, float)) for k in ("size", "mtime", "atime")))
+                and all(measurement(rec.get(k)) for k in ("size", "mtime", "atime")))
     data = json.loads(text)
     if not isinstance(data, dict):
         return None
-    rows = data.get("canaries") or []
+    rows = data.get("canaries", [])
     return data if isinstance(rows, list) and all(map(usable, rows)) else None
 
 

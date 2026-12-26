@@ -1,6 +1,7 @@
 """The decoy list (canary_state.json) is the only record of where the decoys are.
 A deploy that cannot save it must leave no decoys behind, and a clear must not
 claim success, or throw the list away, when it could not do its job."""
+import json
 import os
 from pathlib import Path
 
@@ -11,6 +12,31 @@ from spyscan import canary
 
 def _files(folder):
     return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+def test_save_preserves_an_unrelated_temporary_file(tmp_path):
+    state = tmp_path / "canary_state.json"
+    other = tmp_path / "canary_state.json.tmp"
+    other.write_bytes(b"unrelated")
+    canary._save_state(state, {"canaries": []})
+    assert other.read_bytes() == b"unrelated"
+    assert json.loads(state.read_bytes()) == {"canaries": []}
+
+
+@pytest.mark.parametrize("rows", [None, False, 0, "", {}])
+def test_clear_preserves_invalid_lists(tmp_path, rows):
+    state = tmp_path / "canary_state.json"
+    before = json.dumps({"canaries": rows}).encode()
+    state.write_bytes(before)
+    with pytest.raises(canary.DamagedStateError):
+        canary.clear(state)
+    assert state.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", [True, False, float("inf"), float("-inf"), float("nan")])
+def test_invalid_measurements_are_rejected(value):
+    row = dict(path="a.txt", sha256="abc", size=1, mtime=2, atime=value)
+    assert canary._parse_state(json.dumps({"canaries": [row]})) is None
 
 
 def test_a_deploy_that_cannot_save_its_list_plants_nothing(tmp_path):
