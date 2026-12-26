@@ -78,7 +78,7 @@
     <a class="btn btn-primary" href="https://github.com/NAJEMWEHBE/spyscan/releases/latest">Download for Windows</a>
     <a class="btn btn-ghost" href="https://github.com/NAJEMWEHBE/spyscan">View source on GitHub</a>
   </div>
-  <p class="cta-note">Free download · v0.2.0 · unsigned exe (SmartScreen will warn — verify the SHA-256, or run from source)</p>
+  <p class="cta-note">Free download · unsigned exe (SmartScreen will warn — verify the SHA-256, or run from source)</p>
   <div class="shot"><img src="app-screenshot.png" alt="SpyScan desktop app: Scan now button, findings table, local-only offline badge"></div>
 </header>
 
@@ -111,11 +111,8 @@
 
 <section>
   <h2>Verify your download</h2>
-  <p style="color: var(--muted);">The v0.2.0 exe is not code-signed yet. Check the hash before running it:</p>
-  <pre>PS&gt; Get-FileHash SpyScan.exe -Algorithm SHA256
-
-a694bf98f6bf154fa925d97fd228f5efa9a61adea054ee9bcfd688a93519fac4  SpyScan.exe
-8e325a58cab3e34466b3c2a2e13a996928bc6182382200042ef5c473c51c03f4  SpyScan-v0.2.0-win64.zip</pre>
+  <p style="color: var(--muted);">The exe is not code-signed yet. Before running it, check that its hash matches the one in <code>SHA256SUMS</code> on the <a href="https://github.com/NAJEMWEHBE/spyscan/releases/latest">release page</a>:</p>
+  <pre>PS&gt; Get-FileHash SpyScan.exe -Algorithm SHA256</pre>
   <p style="color: var(--muted); margin-top: 12px;">Both files are built by the release workflow and carry a signed build attestation: <code>gh attestation verify SpyScan.exe --repo NAJEMWEHBE/spyscan</code>.</p>
   <p style="color: var(--muted); margin-top: 12px;">Cross-check it yourself: search the hash on <a href="https://www.virustotal.com/">VirusTotal</a>. A few heuristic engines may flag any unsigned PyInstaller one-file exe — that packaging pattern (self-extracting Python runtime) resembles how some malware bundles itself, which is a known false-positive source. The source is open; when in doubt, build it yourself.</p>
   <p style="color: var(--muted); margin-top: 12px;">Prefer auditable? Clone the repo, <code>pip install -e .</code>, run <code>spyscan-app</code> (Python 3.13+).</p>

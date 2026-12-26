@@ -15,7 +15,10 @@ console code page can never mangle a non-ASCII path). The script sees it as
 """
 from __future__ import annotations
 import json
+import os
 import subprocess
+
+from spyscan.proc import NO_WINDOW
 
 # Prepended to every script. UTF-8 output; $data parsed from stdin JSON.
 _PRELUDE = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -27,6 +30,21 @@ def encode_data(data) -> bytes:
     return json.dumps(data, ensure_ascii=True).encode("ascii")
 
 
+def _env() -> dict[str, str]:
+    """Our environment, with only Windows' own PowerShell modules on the module path.
+
+    Started from PowerShell 7, spyscan inherits a PSModulePath that Windows
+    PowerShell cannot use: Get-AuthenticodeSignature then fails to load and every
+    signature reads as unknown. A folder put first there could also answer in
+    place of Windows' own commands.
+    """
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    root = os.environ.get("SystemRoot") or os.environ.get("windir")
+    if root:
+        env["PSModulePath"] = root + r"\System32\WindowsPowerShell\v1.0\Modules"
+    return env
+
+
 def run(script: str, data=None, *, timeout: float = 60) -> bytes:
     """Run ``script`` (constant text) with ``data`` available as ``$data``.
 
@@ -36,7 +54,8 @@ def run(script: str, data=None, *, timeout: float = 60) -> bytes:
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PRELUDE + script],
-            input=encode_data(data), capture_output=True, timeout=timeout)
+            input=encode_data(data), capture_output=True, timeout=timeout,
+            creationflags=NO_WINDOW, env=_env())
         return out.stdout or b""
     except Exception:
         return b""

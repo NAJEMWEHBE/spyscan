@@ -2,6 +2,7 @@ from __future__ import annotations
 import csv, io, subprocess
 from spyscan import powershell
 from spyscan.facts import Fact, make_key
+from spyscan.proc import NO_WINDOW
 from spyscan.collectors.base import Collector, ScanContext, decode_console, has_csv_column, is_tempish
 
 name = "drivers"
@@ -28,7 +29,7 @@ def gather() -> bytes:                       # impure edge (integration-tested)
     try:
         out = subprocess.run(
             ["driverquery", "/fo", "csv", "/v"],
-            capture_output=True, timeout=60).stdout
+            capture_output=True, timeout=60, creationflags=NO_WINDOW).stdout
     except Exception:
         out = b""
     if not has_csv_column(out, "Module Name"):
@@ -83,7 +84,10 @@ class DriversCollector(Collector):
     name = "drivers"
 
     def gather(self, ctx: ScanContext) -> bytes:
-        return gather()
+        raw = gather()
+        if not has_csv_column(raw, "Module Name"):
+            ctx.problems.append("drivers: Windows gave no list")
+        return raw
 
     def parse(self, raw) -> list[Fact]:
         return parse(raw)

@@ -108,6 +108,12 @@ async function refreshCanary() {
 
   const list = $("canaryList");
   const meta = $("canaryMeta");
+  if (d.error) {
+    $("canaryStatus").textContent = `The decoys cannot be checked: ${d.error}`;
+    list.hidden = true; list.innerHTML = "";
+    meta.textContent = "";
+    return;
+  }
   const clearBtn = $("canaryClearBtn");
 
   if (!d.deployed) {
@@ -181,13 +187,18 @@ async function doCanaryClear() {
   const old = btn.textContent;
   btn.textContent = "Clearing...";
   try {
-    const failed = failureMessage(await postJSON("/api/canary/clear"),
-                                  "Could not clear the decoys", "the decoys were removed");
+    const res = await postJSON("/api/canary/clear");
+    const failed = failureMessage(res, "Could not clear the decoys", "the decoys were removed");
+    const lost = (res.data && res.data.missing) || [];
     // Enabled again before the refresh: refreshCanary sets it from the real
     // state, and leaves it alone when the status cannot be read.
     btn.textContent = old; btn.disabled = false;
     await refreshCanary();
     if (failed) $("canaryStatus").textContent = failed + " Some may still be on disk.";
+    else if (lost.length) {
+      $("canaryStatus").textContent = "Cleared. Not found (deleted, or on a disk that is not " +
+        `connected) and no longer watched: ${lost.join(", ")}`;
+    }
   } catch (e) {
     btn.textContent = old; btn.disabled = false;
     $("canaryStatus").textContent = "Could not clear the decoys (local service error).";
@@ -198,6 +209,7 @@ async function doCanaryAudit() {
   let d;
   try { d = await getJSON("/api/canary/audit-setup"); }
   catch (e) { $("canaryStatus").textContent = "Could not reach the local service."; return; }
+  if (d.error) { $("canaryStatus").textContent = `The decoys cannot be checked: ${d.error}`; return; }
   if (!d.deployed) { $("canaryAudit").hidden = true; return; }
   $("canaryAuditCmds").textContent = d.commands;
   $("canaryAudit").hidden = false;
@@ -216,7 +228,8 @@ async function doCanaryAuditCopy() {
 
 /* ---------- verdict ---------- */
 
-function showVerdict(summary) {
+function showVerdict(summary, meta) {
+  const gaps = (meta && meta.not_checked) || [];
   let bucket, title, sub, icon;
   if (summary.alert > 0) {
     bucket = "ALERT"; icon = "!";
@@ -229,8 +242,16 @@ function showVerdict(summary) {
   } else {
     bucket = "CLEAN"; icon = TICK;
     title = "No high-risk findings";
-    sub = "Device likely clean - but a clean result is not proof (see limits).";
+    sub = gaps.length || summary.unchecked > 0
+      ? "Nothing high-risk in what could be checked."
+      : "Device likely clean - but a clean result is not proof (see limits).";
   }
+  if (summary.unchecked > 0) {
+    const n = summary.unchecked;
+    sub += ` ${n} entr${n === 1 ? "y" : "ies"} gave no answer to the signature check ` +
+           `and stay${n === 1 ? "s" : ""} unchecked: see the HTML report.`;
+  }
+  for (const gap of gaps) sub += ` Not checked: ${gap}.`;
   verdict.className = "verdict " + bucket;
   verdictIcon.textContent = icon;
   verdictTitle.textContent = title;
@@ -284,14 +305,13 @@ async function doScan(route = "/api/scan") {
     const withDefender = document.getElementById("defenderToggle")?.checked;
     const { ok, status, data } = await postJSON(route + (withDefender ? "?defender=1" : ""));
     if (!ok || data.ok === false) {
-      const msg = data && data.error ? data.error : `scan failed (HTTP ${status})`;
-      scanHint.textContent = msg.includes("baseline")
+      setScanning(false);              // first: it resets the hint line
+      scanHint.textContent = status === 409
         ? "No baseline yet - set a baseline first (panel below)."
-        : "Scan failed: " + msg;
-      setScanning(false);
+        : "Scan failed: " + (data && data.error ? data.error : `HTTP ${status}`);
       return;
     }
-    showVerdict(data.summary);
+    showVerdict(data.summary, data.meta);
     renderFindings(data.findings || [], data.summary);
     reportBtn.disabled = false;
     setScanning(false);

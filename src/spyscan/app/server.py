@@ -21,6 +21,7 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
+import sqlite3
 from pathlib import Path
 
 from flask import Flask, jsonify, send_from_directory, abort, request, redirect
@@ -113,6 +114,12 @@ def create_app(root: Path | None = None, db: Path | None = None,
         if request.method == "POST" and not request.is_json:
             abort(415, "POST bodies must be application/json")
         return None
+
+    @app.errorhandler(OSError)
+    @app.errorhandler(sqlite3.Error)
+    def _storage_failed(e):
+        # JSON the UI can show; Flask's own 500 page reads as just "HTTP 500"
+        return jsonify({"ok": False, "error": service.storage_error(e, root)}), 500
 
     @app.get("/")
     def index():
@@ -228,7 +235,12 @@ def create_app(root: Path | None = None, db: Path | None = None,
     @app.post("/api/canary/clear")
     def api_canary_clear():
         res = canary.clear(service.canary_state_path(root))
-        return jsonify({"ok": True, "removed": res["removed"],
-                        "missing": res["missing"]})
+        out = {"ok": not res["failed"], "removed": res["removed"],
+               "missing": res["missing"], "failed": res["failed"]}
+        if res["failed"]:
+            n = len(res["failed"])
+            out["error"] = (f"{n} decoy{'' if n == 1 else 's'} in use or not permitted; "
+                            "still tracked, so try again later")
+        return jsonify(out)
 
     return app

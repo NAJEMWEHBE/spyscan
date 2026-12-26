@@ -45,13 +45,13 @@ Your safety matters more than any scan result. Software that watches you can als
 
 ### Option A — packaged app (no Python needed)
 
-1. Download `SpyScan-v0.2.0-win64.zip` (one-folder build) or the single-file `SpyScan.exe`
-   from [Releases](https://github.com/NAJEMWEHBE/spyscan/releases).
+1. Download the `SpyScan-v…-win64.zip` (one-folder build) or the single-file `SpyScan.exe`
+   from the [latest release](https://github.com/NAJEMWEHBE/spyscan/releases/latest).
 2. Verify it against `SHA256SUMS` from the same release (or check its build provenance with
    `gh attestation verify SpyScan.exe --repo NAJEMWEHBE/spyscan`):
 
    ```powershell
-   Get-FileHash .\SpyScan-v0.2.0-win64.zip -Algorithm SHA256
+   Get-FileHash .\SpyScan-v*-win64.zip -Algorithm SHA256
    ```
 
 3. Unzip and run `SpyScan\SpyScan.exe` (or run the single-file `SpyScan.exe` directly). The exe is currently **unsigned**, so SmartScreen will warn
@@ -92,7 +92,7 @@ A baseline taken on a PC that is already being watched would record the spyware 
 .\.venv\Scripts\spyscan triage      # or the app's "First look (no baseline)" button
 ```
 
-It scores what is there now on absolute signals: every autostart, service, scheduled task and driver gets a signature check; one that is not proven Microsoft-signed, or is Microsoft-signed but refused the floor (its reason line says why), scores +2, and climbs to REVIEW or ALERT only with a second signal (unsigned, runs from temp/AppData, a script host such as PowerShell or rundll32 launching a payload from a user folder or the web, a known-bad indicator). A signed vendor tool alone stays INFO. It never writes `baseline.db`. Expect more to review than a baseline scan, and read the [safety notes](#if-you-think-someone-is-watching-you) first.
+It scores what is there now on absolute signals: every autostart, service, scheduled task and driver is scored, and the 150 most suspicious get a signature check (the result says how many were left out); one that is not proven Microsoft-signed, or is Microsoft-signed but refused the floor (its reason line says why), scores +2, and climbs to REVIEW or ALERT only with a second signal (unsigned, runs from temp/AppData, a script host such as PowerShell or rundll32 launching a payload from a user folder or the web, a known-bad indicator). A signed vendor tool alone stays INFO. It never writes `baseline.db`. Expect more to review than a baseline scan, and read the [safety notes](#if-you-think-someone-is-watching-you) first.
 
 ### Standalone app
 

@@ -127,6 +127,9 @@ def score_fact(f: Fact) -> dict:
             add(3, "new since baseline")
     if a.get("signed") is False or a.get("verified") is False:
         add(2, "unsigned / unverified binary")
+    if a.get("signature_unanswered"):
+        # no points (a failed check must score like no check), but never silent
+        reasons.append("its signature check gave no answer, so it stays unchecked")
     if a.get("from_temp"):
         # +3 (not the plan's +2): execution from %TEMP%/AppData is a strong,
         # well-cited signal (GROUNDING-BRIEF s2) and the plan's own Task-12 test

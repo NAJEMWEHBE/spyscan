@@ -2,7 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
-from spyscan.collectors.base import split_command
+from spyscan.collectors.base import exe_from_command, split_command
 from spyscan.finding import Finding
 from spyscan.diff import diff_facts
 from spyscan.score import score_fact, no_resolvable_parent
@@ -92,11 +92,39 @@ def _exe_path_for(f: Fact) -> str:
     program is cut out of it first (audit #5), the way CreateProcess cuts it
     and the Microsoft floor reads it (split_command), so the file signed is
     the file that runs."""
+    command = _command_of(f)
+    return image_path_of(f.attrs) if command is None else split_command(command).program
+
+
+def _command_of(f: Fact) -> str | None:
+    """The command line of a service or task; None for a fact that names its file."""
     if f.kind == "scheduled_task":
-        return split_command(str(f.attrs.get("task_to_run") or "")).program
-    if f.kind == "service":
-        return split_command(image_path_of(f.attrs)).program
-    return image_path_of(f.attrs)
+        return str(f.attrs.get("task_to_run") or "")
+    return image_path_of(f.attrs) if f.kind == "service" else None
+
+
+def _second_reading(f: Fact) -> str:
+    """The other file a service or task command can mean, or ''.
+
+    ``C:\\Apps\\v1.2 Kit\\agent.exe -k`` without quotes: split_command stops at
+    ``C:\\Apps\\v1.2``, while the text up to the first .exe names the program. No
+    guess decides between them: both files are checked, a bad answer about
+    either counts, and neither one's signature vouches for the entry."""
+    command = _command_of(f)
+    if command is None:
+        return ""
+    other = exe_from_command(command)
+    return "" if other.lower() == split_command(command).program.lower() else other
+
+
+def _worse(one: dict, two: dict) -> dict:
+    """One verdict for an entry that can mean two files: unsigned when either is,
+    else unknown when either is, and never signed BY anyone."""
+    said = {one.get("signed"), two.get("signed")}
+    signed = False if False in said else None if None in said else True
+    silent = _signature.UNANSWERED in (one.get("status"), two.get("status"))
+    return {"signed": signed, "verified": signed, "trusted_ms": False, "signer": "",
+            "status": _signature.UNANSWERED if silent else ""}
 
 
 def _is_enrich_candidate(finding: "Finding") -> bool:
@@ -228,7 +256,8 @@ def build_findings(baseline: list[Fact], current: list[Fact],
       defender:  callable(path)->{defender_hit,threat}, or None (off by default;
                  a heavy per-file MpCmdRun scan ~2 min each, so opt-in only).
       max_enrich: hard cap on signer/hash calls; surplus candidates are skipped
-                 with a one-line notice (never a silent cap).
+                 and marked ``signature_over_limit``, so the service can tell the
+                 user how many (never a silent cap).
       defender_max: separate, tighter cap on the Defender scans -- only the most
                  -suspicious ``defender_max`` files STILL actionable after the
                  signature check are scanned; the rest log a skip notice.
@@ -307,6 +336,8 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         skipped = len(candidates) - max_enrich
         log(f"  [enrich] {len(candidates)} candidates, cap {max_enrich}: "
             f"skipping {skipped} (raise max_enrich to enrich more)")
+        for fd in candidates[max_enrich:]:
+            fd.fact.attrs["signature_over_limit"] = True
         candidates = candidates[:max_enrich]
 
     # Defender is opt-in AND heavy (per-file MpCmdRun ~2 min), so it is capped hard
@@ -319,9 +350,15 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
         # Defender see the same file the signer does (audit #10)
         path = _signature.resolve_image(path) or path
+        other = _second_reading(fd.fact)
+        other = _signature.resolve_image(other) or other
         a = fd.fact.attrs
         try:
             sig = signer(path)
+            if other:
+                sig = _worse(sig, signer(other))
+            if sig.get("status") == _signature.UNANSWERED:
+                a["signature_unanswered"] = True
             # A determinate probe (signed is True/False) replaces the cheap autoruns
             # signal. An UNKNOWN probe (signed is None: timeout/error) must NOT clobber
             # an existing determinate signal to None -- e.g. an autoruns '(Not verified)'
@@ -343,7 +380,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # it costs nothing by default -- the shipped allowlist has none, and the
         # known-bad hash-IOC engine was deliberately dropped, so allowlist is the
         # only consumer of sha256.
-        if allowlist.sha256 and not a.get("sha256"):
+        if allowlist.sha256 and not a.get("sha256") and not other:
             h = _hashing.sha256(path)
             if h:
                 a["sha256"] = h
@@ -353,13 +390,16 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # most-suspicious first.
         if defender is not None:
             if defender_used < defender_max:
-                try:
-                    dv = defender(path)
-                    for k in _DEFENDER_ATTRS:
-                        if k in dv:
-                            a[k] = dv[k]
-                except Exception:
-                    pass
+                for p in ([other, path] if other else [path]):
+                    try:
+                        dv = defender(p)
+                        for k in _DEFENDER_ATTRS:
+                            if k in dv:
+                                a[k] = dv[k]
+                    except Exception:
+                        pass
+                    if a.get("defender_hit"):
+                        break                   # one bad file is enough
                 defender_used += 1
             else:
                 defender_skipped += 1
