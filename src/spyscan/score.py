@@ -113,7 +113,10 @@ def score_fact(f: Fact) -> dict:
         # A Microsoft-signed entry the floor refused says why instead (the
         # allowlist owns that wording): its binary IS proven, its command is not.
         why = a.get("floor_refused") or "persistence entry not proven Microsoft-signed"
-        add(2, f"{why} (first look, no baseline)")
+        # A command nobody can read is shown on its own (4 = REVIEW): what it
+        # hides is not known, and INFO would hide the entry as well.
+        unread = a.get("command_unreadable") and not a.get("script_payload")
+        add(4 if unread else 2, f"{why} (first look, no baseline)")
     elif a.get("floor_refused"):
         # a baseline scan: the refusal adds no points (the signals below do), but the
         # user must see why a Microsoft-signed entry is scored like any other program

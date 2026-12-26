@@ -191,7 +191,9 @@ def _cut_is_sure(cut: CommandCut) -> bool:
     be planted by an administrator: in the system drive's root, in a protected
     folder, or as ``C:\\ProgramData\\Microsoft\\Windows.exe`` (Windows lets
     ordinary users only read that folder), which the unquoted commands of
-    Defender's own tasks try before ``...\\Windows Defender\\Platform``."""
+    Defender's own tasks try before ``...\\Windows Defender\\Platform``.
+    A shorter prefix that names a script host is never sure: the host is there,
+    and the rest is what it is handed."""
     if cut.exact:
         return True
     if not cut.skipped:
@@ -202,7 +204,7 @@ def _cut_is_sure(cut: CommandCut) -> bool:
         os.environ.get("ProgramData") or "C:\\ProgramData", "Microsoft")).lower()
     for prefix in cut.skipped:
         tried = _win_path(prefix + ".exe")
-        if tried is None or "\\" not in tried:
+        if tried is None or "\\" not in tried or _is_host({_exe_name(tried)}):
             return False
         folder = ntpath.dirname(tried).lower().rstrip("\\")
         if (folder + "\\" != drive_root and folder != defender_parent
@@ -304,8 +306,11 @@ def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], Comman
     """(refusal, hosts). ``refusal`` says why the program itself cannot stand
     for what the signature verified (not named, unreadable, or outside the
     protected folders), else None. ``hosts`` is every launch that runs a script/proxy
-    host, with the host's names; a launch whose program cannot be read is
-    listed with None (it may be one)."""
+    host, with the host's names; a launch whose program cannot be read and that
+    names no host is listed with None (it may be one).
+
+    Where the end of the program is not certain, the whole command counts as what
+    the host is handed: a cut in the wrong place must never hide it."""
     image, exact, commands, launches = _command_view(attrs)
     target = str(attrs.get("signed_image") or "").strip() or image
     path = _win_path(target) if target else ""
@@ -320,25 +325,22 @@ def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], Comman
     names = {_exe_name(str(attrs.get("original_filename") or "")),
              _exe_name(_rough_path(target) if path is None else path),
              _exe_name(_rough_path(image) if image_path is None else image_path)} - {""}
+    judged = str(attrs.get("signed_image") or "").strip()
     image_host = _is_host(names)
     hosts: list[tuple[set[str], CommandCut | None]] = []
     for command, cut in zip(commands, launches):
         lpath = _win_path(cut.program) if cut.program else ""
-        if lpath is None:
-            # unreadable for the floor, but the payload check still wants to know
-            # what a host is handed
-            lnames = {_exe_name(_rough_path(cut.program))} - {""}
-            is_host = image_host or _is_host(lnames)
-            hosts.append((names | lnames, CommandCut(cut.program, cut.args, False)
-                          if is_host else None))
+        lnames = {_exe_name(_rough_path(cut.program) if lpath is None else lpath)} - {""}
+        if not (image_host or _is_host(lnames)):
+            if lpath is None:
+                hosts.append((names | lnames, None))
             continue
-        lnames = {_exe_name(lpath)} - {""}
-        if image_host and not lnames <= names:
-            # the command does not start with the host's name (a WMI consumer
-            # names it apart, in ExecutablePath), so all of it is arguments
-            cut = CommandCut(cut.program, command.strip(), cut.exact, cut.skipped)
-        if image_host or _is_host(lnames):
-            hosts.append((names | lnames, cut))
+        # A WMI consumer names its program apart, in ExecutablePath, so its command
+        # need not start with the host's name: then all of it is arguments.
+        certain = (cut.exact or cut.program == judged) and not (image_host and not lnames <= names)
+        hosts.append((names | lnames, CommandCut(
+            cut.program, cut.args if certain else command.strip(),
+            cut.exact and lpath is not None, () if lpath is None else cut.skipped)))
     return refusal, hosts
 
 

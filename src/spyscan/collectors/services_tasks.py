@@ -151,7 +151,13 @@ class ServicesTasksCollector(Collector):
     name = "services_tasks"
 
     def gather(self, ctx: ScanContext) -> dict:
-        return gather()
+        raw = gather()
+        # no Windows is without services or tasks: nothing back means not checked
+        for key, column, part in (("services", "Name", "services"),
+                                  ("tasks", "TaskName", "scheduled tasks")):
+            if not has_csv_column(raw.get(key, b""), column):
+                ctx.problems.append(f"{part}: Windows gave no list")
+        return raw
 
     def parse(self, raw) -> list[Fact]:
         return parse(raw)

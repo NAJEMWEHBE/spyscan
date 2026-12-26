@@ -84,7 +84,10 @@ class DriversCollector(Collector):
     name = "drivers"
 
     def gather(self, ctx: ScanContext) -> bytes:
-        return gather()
+        raw = gather()
+        if not has_csv_column(raw, "Module Name"):
+            ctx.problems.append("drivers: Windows gave no list")
+        return raw
 
     def parse(self, raw) -> list[Fact]:
         return parse(raw)

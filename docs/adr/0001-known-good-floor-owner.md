@@ -111,4 +111,5 @@ what runs, and fails closed when the scanner cannot tell:
   `/V`).
 - A Microsoft-signed entry refused the floor carries the reason
   (`floor_refused`), so a first look says why instead of "not proven
-  Microsoft-signed".
+  Microsoft-signed". When its command cannot be read with confidence, a first look
+  puts the entry in REVIEW on that alone.

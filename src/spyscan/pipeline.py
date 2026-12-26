@@ -8,7 +8,7 @@ from spyscan.diff import diff_facts
 from spyscan.score import score_fact, no_resolvable_parent
 from spyscan.rules.ioc import IOCMatcher
 from spyscan.rules.proxy_hosts import POWERSHELL_HOSTS
-from spyscan.allowlist import Allowlist, microsoft_floor, script_host_args
+from spyscan.allowlist import REFUSED_UNREADABLE, Allowlist, microsoft_floor, script_host_args
 from spyscan.enrich import signature as _signature
 from spyscan.enrich import hashing as _hashing
 from spyscan.enrich import peinfo as _peinfo
@@ -87,12 +87,14 @@ def _exe_path_for(f: Fact) -> str:
     Services and tasks hold a COMMAND LINE (PathName / Task To Run), so the
     program is cut out of it first (audit #5), the way CreateProcess cuts it
     and the Microsoft floor reads it (split_command), so the file signed is
-    the file that runs."""
+    the file that runs. So does an Autoruns row that leaves Image Path blank."""
     if f.kind == "scheduled_task":
         return split_command(str(f.attrs.get("task_to_run") or "")).program
     if f.kind == "service":
         return split_command(image_path_of(f.attrs)).program
-    return image_path_of(f.attrs)
+    return image_path_of(f.attrs) or (
+        split_command(str(f.attrs.get("launch_string") or "")).program
+        if f.kind == "autostart" else "")
 
 
 def _files_for(f: Fact) -> list[str]:
@@ -100,16 +102,18 @@ def _files_for(f: Fact) -> list[str]:
     (signature.program_files), else its image path as it is ('' if none).
 
     Only an unquoted command is ambiguous, so this asks for the whole command
-    where the collector has one: a task, a service, a Run or Winlogon value. A
-    Startup shortcut names its target apart from the arguments, exactly."""
+    where the collector has one: a task, a service, a Run or Winlogon value, an
+    Autoruns row with a blank Image Path. A Startup shortcut names its target
+    apart from the arguments, exactly."""
     a = f.attrs
     if f.kind == "scheduled_task":
         command = str(a.get("task_to_run") or "")
     elif f.kind == "service":
         command = image_path_of(a)
-    elif f.kind == "autostart" and a.get("source") == "native" and "shortcut" not in a \
-            and exe_from_command(str(a.get("launch_string") or "")) == a.get("image_path"):
-        command = str(a["launch_string"])
+    elif f.kind == "autostart" and (not a.get("image_path") or (
+            a.get("source") == "native" and "shortcut" not in a
+            and exe_from_command(str(a.get("launch_string") or "")) == a.get("image_path"))):
+        command = str(a.get("launch_string") or "")
     else:
         command = ""
     files = _signature.program_files(command)
@@ -140,13 +144,14 @@ def _worst(files: list[str], signer) -> tuple[str, dict, list[str]]:
 
 
 def _defender_files(judged: str, files: list[str]) -> list[str]:
-    """What Defender looks at: the file that was judged, then the longest path the
-    command can mean. Never more, and no place that cannot be opened: the scans
-    are few, and names put in the way must not use them up."""
-    wanted = list(dict.fromkeys([judged, files[-1]]))
-    if len(files) > 1:
-        wanted = [p for p in wanted if _signature.resolve_image(p)]
-    return wanted
+    """What Defender looks at: the file Windows starts (the first that can be
+    opened), the one that was judged and the longest path the command can mean.
+    Never more, and no place that cannot be opened: names put in the way must not
+    use up the scans, nor take the place of the file that runs."""
+    if len(files) == 1:
+        return [judged]
+    there = [p for p in files if _signature.resolve_image(p)]
+    return list(dict.fromkeys(there[:1] + [p for p in there if p == judged] + there[-1:]))
 
 
 def _hash_for(files: list[str], known: set[str]) -> str | None:
@@ -257,7 +262,7 @@ def _apply_allowlist(a: dict, entity_key: str, allowlist: Allowlist,
         attrs.setdefault("image", str(a["path"]))
     if observed and observed.get("cmdlines"):
         attrs.setdefault("cmdlines", list(observed["cmdlines"]))
-    for key in ("allowlisted", "allowlist_reason", "floor_refused"):
+    for key in ("allowlisted", "allowlist_reason", "floor_refused", "command_unreadable"):
         a.pop(key, None)
     ok, reason = allowlist.matches(attrs)
     if ok:
@@ -267,6 +272,7 @@ def _apply_allowlist(a: dict, entity_key: str, allowlist: Allowlist,
         _floored, why = microsoft_floor(attrs)
         if why:
             a["floor_refused"] = why
+            a["command_unreadable"] = why == REFUSED_UNREADABLE
 
 
 def build_findings(baseline: list[Fact], current: list[Fact],
@@ -287,7 +293,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                  skipped with a one-line notice. The service sets none: the app
                  shows no log, so there a cap would be a silent one.
       defender_max: separate, tighter cap on the Defender scans -- only the most
-                 -suspicious ``defender_max`` files STILL actionable after the
+                 -suspicious ``defender_max`` entries STILL actionable after the
                  signature check are scanned; the rest log a skip notice.
       allowlist: an Allowlist of user known-good rules, or None to load the
                  shipped config/allowlist.json. A matched fact is flagged
@@ -373,6 +379,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
 
     # Defender is opt-in AND heavy (per-file MpCmdRun ~2 min), so it is capped hard
     # at defender_max -- the most-suspicious candidates first (list is score-desc).
+    # An entry whose command can mean several files takes one turn, not several.
     defender_used = defender_skipped = 0
     for fd, some in zip(candidates, files):
         if not some[0]:
@@ -414,10 +421,12 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # signed-but-abused binary should still be flagged), capped at defender_max
         # since each scan is ~2 min. Candidates are score-desc, so the cap keeps the
         # most-suspicious first.
-        for p in _defender_files(path, some) if defender is not None else ():
-            if a.get("defender_hit"):
-                break                   # one bad file is enough
-            if defender_used < defender_max:
+        wanted = _defender_files(path, some) if defender is not None else []
+        if wanted and defender_used >= defender_max:
+            defender_skipped += 1
+        elif wanted:
+            defender_used += 1
+            for p in wanted:
                 try:
                     dv = defender(p)
                     for k in _DEFENDER_ATTRS:
@@ -425,12 +434,14 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                             a[k] = dv[k]
                 except Exception:
                     pass
-                defender_used += 1
-            else:
-                defender_skipped += 1
-        # now that the file is known, a host written without .exe shows its payload
-        if a.get("first_look") and _script_payload(a):
-            a["script_payload"] = True
+                if a.get("defender_hit"):
+                    break                   # one bad file is enough
+        # now that the file is known, so is where its arguments begin, also when
+        # its signature gave no answer
+        if a.get("first_look"):
+            a.pop("script_payload", None)
+            if _script_payload({**a, "signed_image": a.get("signed_image") or path}):
+                a["script_payload"] = True
         # re-apply the allowlist: enrichment may have resolved a signer/sha that
         # now matches a signer/hash rule (path_globs already matched in pass 1).
         _apply_allowlist(a, fd.fact.entity_key, allowlist, fd.fact.observed, fd.fact.kind)
@@ -443,8 +454,8 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         log(f"  [signature] {len(unanswered)} file{'' if len(unanswered) == 1 else 's'} "
             f"gave no answer: {'; '.join(sorted(unanswered)[:10])}")
     if defender_skipped:
-        log(f"  [defender] scanned {defender_used} file(s) (cap {defender_max}); "
-            f"skipped {defender_skipped} still-suspicious file(s) -- raise defender_max "
+        log(f"  [defender] scanned {defender_used} entries (cap {defender_max}); "
+            f"skipped {defender_skipped} still-suspicious -- raise defender_max "
             f"to scan more")
 
     # removed persistence: a persistence entry present at baseline but gone now is a possible
