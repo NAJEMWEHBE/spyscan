@@ -147,6 +147,19 @@ def exe_from_command(cmd: str) -> str:
     return c[:m.end()] if m else first
 
 
+def first_exe(cmd: str) -> str:
+    """The text up to the first ``.exe`` (else the first word), quotes aside: the
+    program v0.2.0 read out of every command. Not always the one Windows starts,
+    but its file is always checked too, so no newer way of reading a command, and
+    no file put in the way, shows less than that did."""
+    c = (cmd or "").strip()
+    if c[:1] == '"':
+        end = c.find('"', 1)
+        return c[1:end] if end > 0 else c[1:]
+    i = c.lower().find(".exe")
+    return c[:i + 4] if i >= 0 else (c.split() or [""])[0]
+
+
 @dataclass(frozen=True)
 class CommandCut:
     """A command line cut into the program Windows starts and the rest.

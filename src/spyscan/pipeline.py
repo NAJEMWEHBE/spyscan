@@ -2,7 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
-from spyscan.collectors.base import exe_from_command, split_command
+from spyscan.collectors.base import exe_from_command, first_exe, split_command
 from spyscan.finding import Finding
 from spyscan.diff import diff_facts
 from spyscan.score import score_fact, no_resolvable_parent
@@ -97,40 +97,59 @@ def _exe_path_for(f: Fact) -> str:
         if f.kind == "autostart" else "")
 
 
-def _files_for(f: Fact) -> list[str]:
-    """The file(s) to check for a fact: those its command can start on this disk
-    (signature.program_files), else its image path as it is ('' if none).
-
-    Only an unquoted command is ambiguous, so this asks for the whole command
-    where the collector has one: a task, a service, a Run or Winlogon value, an
-    Autoruns row with a blank Image Path. A Startup shortcut names its target
-    apart from the arguments, exactly."""
+def _commands_of(f: Fact) -> list[str]:
+    """The command line(s) a fact runs, where the collector has them whole: a
+    task, a service, a Run value, the parts of a Winlogon value, an Autoruns row
+    with a blank Image Path. [] where the program is named apart from the
+    arguments, exactly (a Startup shortcut, a process, a driver)."""
     a = f.attrs
+    launch = str(a.get("launch_string") or "")
+    commands = []
     if f.kind == "scheduled_task":
-        command = str(a.get("task_to_run") or "")
+        commands = [str(a.get("task_to_run") or "")]
     elif f.kind == "service":
-        command = image_path_of(a)
+        commands = [image_path_of(a)]
+    elif f.kind == "autostart" and a.get("source") == "native" and \
+            str(a.get("location") or "").endswith("\\Winlogon"):
+        commands = launch.split("; ") + [launch]       # the collector joined them
     elif f.kind == "autostart" and (not a.get("image_path") or (
             a.get("source") == "native" and "shortcut" not in a
-            and exe_from_command(str(a.get("launch_string") or "")) == a.get("image_path"))):
-        command = str(a.get("launch_string") or "")
-    else:
-        command = ""
-    files = _signature.program_files(command)
-    if files:
-        return files
-    # %windir%\\... and bare 'rundll32.exe' -> the real file, so the hash and
-    # Defender see the same file the signer does (audit #10)
+            and exe_from_command(launch) == a.get("image_path"))):
+        commands = [launch]
+    return [c for c in dict.fromkeys(commands) if c.strip()]
+
+
+def _first_exe_files(f: Fact) -> list[str]:
+    """The file(s) v0.2.0 checked for a fact (first_exe), those that are there."""
+    named = [first_exe(c) for c in _commands_of(f)] or [_exe_path_for(f)]
+    return [p for p in map(_signature.resolve_image, named) if p]
+
+
+def _files_for(f: Fact) -> list[str]:
+    """The file(s) to check for a fact: those its command can start on this disk,
+    in Windows' order (signature.program_files), and always the one v0.2.0 checked;
+    else its image path as it is ('' if none)."""
+    commands = _commands_of(f)
     path = _exe_path_for(f)
-    # nothing Windows would start ('a.exe,'): the text still names a file to check
-    return [_signature.resolve_image(path)
-            or _signature.resolve_image(exe_from_command(command)) or path]
+    files = [p for c in commands for p in _signature.program_files(c)]
+    if not files:
+        # %windir%\\... and bare 'rundll32.exe' -> the real file, so the hash and
+        # Defender see the same file the signer does (audit #10); and where Windows
+        # would start nothing ('a.exe,'), the text still names a file to check
+        files = [p for p in map(_signature.resolve_image,
+                                [path] + [exe_from_command(c) for c in commands]) if p][:1]
+    once = {}
+    for p in files + _first_exe_files(f):
+        once.setdefault(p.lower(), p)
+    return list(once.values()) or [path]
 
 
-def _worst(files: list[str], signer) -> tuple[str, dict, list[str]]:
+def _worst(files: list[str], signer, allowlist: Allowlist) -> tuple[str, dict, list[str]]:
     """(file, its verdict) for the least trusted of ``files``: an unsigned one,
-    else one nobody could judge, else the first. And every file that gave no
-    answer, whichever one was chosen."""
+    else one nobody could judge, else one signed by a company nobody vouches for,
+    else a Microsoft one (the floor may still refuse it), else one a signer rule
+    of the user covers. So no file is trusted for another file's signer. And
+    every file that gave no answer, whichever one was chosen."""
     verdicts: list[tuple[str, dict]] = []
     for path in files:
         try:
@@ -138,20 +157,28 @@ def _worst(files: list[str], signer) -> tuple[str, dict, list[str]]:
         except Exception:
             verdicts.append((path, {}))      # unknown -- never crash the scan
     silent = [p for p, sig in verdicts if sig.get("status") == _signature.UNANSWERED]
-    path, sig = next(((p, sig) for signed in (False, None) for p, sig in verdicts
-                      if sig.get("signed") is signed), verdicts[0])
+
+    def trust(verdict: tuple[str, dict]) -> int:
+        sig = verdict[1]
+        if not sig.get("signed"):
+            return 0 if sig.get("signed") is False else 1
+        return 4 if allowlist.signer_rule(sig.get("signer")) else 3 if sig.get("trusted_ms") else 2
+    path, sig = min(verdicts, key=trust)         # the first of the least trusted
     return path, sig, silent
 
 
-def _defender_files(judged: str, files: list[str]) -> list[str]:
+def _defender_files(judged: str, files: list[str], first: list[str]) -> list[str]:
     """What Defender looks at: the file Windows starts (the first that can be
-    opened), the one that was judged and the longest path the command can mean.
-    Never more, and no place that cannot be opened: names put in the way must not
-    use up the scans, nor take the place of the file that runs."""
+    opened), the one v0.2.0 scanned (``first``), the one that was judged and the
+    longest path the command can mean. No others, and no place that cannot be
+    opened: names put in the way must not use up the scans, nor take the place of
+    the file that runs."""
     if len(files) == 1:
         return [judged]
     there = [p for p in files if _signature.resolve_image(p)]
-    return list(dict.fromkeys(there[:1] + [p for p in there if p == judged] + there[-1:]))
+    known = {p.lower() for p in first}
+    return list(dict.fromkeys(there[:1] + [p for p in there if p.lower() in known]
+                              + [p for p in there if p == judged] + there[-1:]))
 
 
 def _hash_for(files: list[str], known: set[str]) -> str | None:
@@ -385,7 +412,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         if not some[0]:
             continue
         a = fd.fact.attrs
-        path, sig, silent = _worst(some, signer)
+        path, sig, silent = _worst(some, signer, allowlist)
         if silent:
             a["signature_unanswered"] = True
             unanswered.update(silent)
@@ -421,7 +448,8 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # signed-but-abused binary should still be flagged), capped at defender_max
         # since each scan is ~2 min. Candidates are score-desc, so the cap keeps the
         # most-suspicious first.
-        wanted = _defender_files(path, some) if defender is not None else []
+        wanted = [] if defender is None else \
+            _defender_files(path, some, _first_exe_files(fd.fact))
         if wanted and defender_used >= defender_max:
             defender_skipped += 1
         elif wanted:

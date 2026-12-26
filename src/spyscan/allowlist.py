@@ -435,6 +435,11 @@ class Allowlist:
             entity_keys=data.get("entity_keys"),
         )
 
+    def signer_rule(self, signer: str) -> str:
+        """The user's signer rule that ``signer`` matches, or ''."""
+        low = str(signer or "").lower()
+        return next((s for s in self.signers if s in low), "") if low else ""
+
     def matches(self, attrs: dict) -> tuple[bool, str]:
         """Return (True, "allowlisted: <rule + value>") if any rule matches the
         fact's attrs, else (False, "")."""
@@ -449,12 +454,9 @@ class Allowlist:
                     return True, f"allowlisted: path_glob '{g}' matched {val}"
 
         # signer substring
-        signer = str(attrs.get("signer") or "")
-        if signer:
-            sl = signer.lower()
-            for s in self.signers:
-                if s in sl:
-                    return True, f"allowlisted: signer '{s}' in {signer}"
+        rule = self.signer_rule(attrs.get("signer"))
+        if rule:
+            return True, f"allowlisted: signer '{rule}' in {attrs['signer']}"
 
         # sha256 / md5 against the hash set
         for hkey in ("sha256", "md5"):
