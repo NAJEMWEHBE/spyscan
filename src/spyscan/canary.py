@@ -319,15 +319,19 @@ def check(state_path: Path | None = None, now: float = 0.0) -> list[dict]:
 
 
 def clear(state_path: Path | None = None) -> dict:
-    """Remove every planted canary file + the state file itself.
+    """Remove every planted canary file, then the state file itself.
 
     Safe to call when nothing was deployed (missing/unreadable state -> no-op).
-    Returns {removed:[paths...], missing:[paths...]} for reporting.
+    A decoy that is still there but could not be deleted (open in another
+    program, no permission) is ``failed``, not ``missing``: it stays in the state
+    file, so check() still watches it and a later clear() can still remove it.
+    Returns {removed:[paths...], missing:[paths...], failed:[paths...]}.
     """
     state_path = Path(state_path) if state_path is not None else default_state_path()
     data = _load_state(state_path)
     removed: list[str] = []
     missing: list[str] = []
+    failed: list[dict] = []
     if data and data.get("canaries"):
         for rec in data["canaries"]:
             p = Path(rec["path"])
@@ -338,9 +342,14 @@ def clear(state_path: Path | None = None) -> dict:
                 else:
                     missing.append(str(p))
             except Exception:
-                missing.append(str(p) + " (unlink failed)")
+                failed.append(rec)
+    if failed:
+        state_path.write_text(json.dumps({**data, "canaries": failed}, indent=2),
+                              encoding="utf-8")
+        return {"removed": removed, "missing": missing,
+                "failed": [str(Path(r["path"])) for r in failed]}
     try:
         Path(state_path).unlink()
     except Exception:
         pass
-    return {"removed": removed, "missing": missing}
+    return {"removed": removed, "missing": missing, "failed": []}

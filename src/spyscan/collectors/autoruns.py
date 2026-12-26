@@ -2,6 +2,7 @@ from __future__ import annotations
 import csv, io, shutil, subprocess
 from pathlib import Path
 from spyscan.facts import Fact, make_key
+from spyscan.proc import NO_WINDOW
 from spyscan.resources import app_base, is_frozen   # bundle_dir dropped: nothing is bundled
 from spyscan.collectors.base import Collector, ScanContext, is_tempish
 
@@ -89,7 +90,7 @@ def gather() -> bytes:                       # impure edge (integration-tested)
         raise FileNotFoundError(f"autorunsc not found at {exe}")
     out = subprocess.run(
         [str(exe), "-accepteula", "-a", "*", "-c", "-h", "-s", "-nobanner"],
-        capture_output=True, timeout=180)
+        capture_output=True, timeout=180, creationflags=NO_WINDOW)
     return out.stdout
 
 def _decode(raw: bytes) -> str:

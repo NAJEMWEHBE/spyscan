@@ -2,6 +2,7 @@ from __future__ import annotations
 import csv, io, subprocess
 from spyscan import powershell
 from spyscan.facts import Fact, make_key
+from spyscan.proc import NO_WINDOW
 from spyscan.collectors.base import Collector, ScanContext, decode_console, has_csv_column, is_tempish
 
 name = "services_tasks"
@@ -47,7 +48,7 @@ def gather() -> dict:                        # impure edge (integration-tested)
     try:
         tasks = subprocess.run(
             ["schtasks", "/query", "/fo", "csv", "/v"],
-            capture_output=True, timeout=60).stdout
+            capture_output=True, timeout=60, creationflags=NO_WINDOW).stdout
     except Exception:
         tasks = b""
     if not has_csv_column(tasks, "TaskName"):

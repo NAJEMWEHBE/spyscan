@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 import subprocess
 
+from spyscan.proc import NO_WINDOW
+
 # A threat name looks like  Category:Platform/Family[.Variant][!suffix]
 # e.g. Trojan:Win32/Wacatac.B!ml , Trojan:Win32/Meterpreter
 _THREAT_RE = re.compile(r"\b([A-Za-z][\w\-]*:[A-Za-z0-9]+/[\w\.\!\-@]+)")
@@ -46,7 +48,8 @@ def scan_file(path: str) -> dict:                # impure edge (best-effort)
     try:
         out = subprocess.run([mpcmd, "-Scan", "-ScanType", "3", "-File", path,
                               "-DisableRemediation"],
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, text=True, timeout=120,
+                             creationflags=NO_WINDOW)
         return parse_status(out.stdout.strip(), out.returncode)
     except Exception:
         return {"defender_hit": False, "threat": ""}

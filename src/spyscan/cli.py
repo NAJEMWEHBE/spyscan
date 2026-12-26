@@ -1,6 +1,8 @@
 # src/spyscan/cli.py
 from __future__ import annotations
 import argparse
+import sqlite3
+import sys
 from pathlib import Path
 from spyscan import service
 from spyscan.allowlist import Allowlist
@@ -116,11 +118,18 @@ def cmd_canary(args):
 
     if args.canary_cmd == "clear":
         res = canary.clear(state)
-        print(f"removed {len(res['removed'])} canary file(s); state cleared")
+        print(f"removed {len(res['removed'])} canary file(s)"
+              + ("" if res["failed"] else "; state cleared"))
         for p in res["removed"]:
             print(f"  removed: {p}")
         if res["missing"]:
             print(f"  ({len(res['missing'])} already gone)")
+        if res["failed"]:
+            print(f"  WARNING: {len(res['failed'])} could not be removed (in use, or no "
+                  "permission); still tracked, so run this again later:")
+            for p in res["failed"]:
+                print(f"    {p}")
+            return 1
         return 0
 
     return 0
@@ -162,7 +171,11 @@ def main(argv=None):
     can_sub.add_parser("clear", help="remove decoy files + state")
 
     args = p.parse_args(argv)
-    return args.func(args) or 0
+    try:
+        return args.func(args) or 0
+    except (OSError, sqlite3.Error) as e:
+        print(f"spyscan: {service.storage_error(e)}", file=sys.stderr)
+        return 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

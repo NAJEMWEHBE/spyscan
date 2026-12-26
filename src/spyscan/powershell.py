@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import subprocess
 
+from spyscan.proc import NO_WINDOW
+
 # Prepended to every script. UTF-8 output; $data parsed from stdin JSON.
 _PRELUDE = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$data = [Console]::In.ReadToEnd() | ConvertFrom-Json; ")
@@ -36,7 +38,8 @@ def run(script: str, data=None, *, timeout: float = 60) -> bytes:
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PRELUDE + script],
-            input=encode_data(data), capture_output=True, timeout=timeout)
+            input=encode_data(data), capture_output=True, timeout=timeout,
+            creationflags=NO_WINDOW)
         return out.stdout or b""
     except Exception:
         return b""

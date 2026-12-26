@@ -49,6 +49,13 @@ def _root(root: Path | None) -> Path:
     return Path(root) if root is not None else ROOT
 
 
+def storage_error(err: Exception, root: Path | None = None) -> str:
+    """One sentence for a file or database error, naming the folder spyscan
+    writes to: the usual cause is running it from a place that is read-only."""
+    return (f"could not read or write its files in {_root(root)}: {err}. Run it from a "
+            "folder you can write to, such as one inside Documents.")
+
+
 def indicators_dir(root: Path | None = None) -> Path:
     """IOC indicator-list dir.
 
