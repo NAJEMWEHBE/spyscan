@@ -3,11 +3,11 @@ v0.2.1, and services and tasks whose command can be read two ways. Plain text fi
 and stand-ins only: no program starts, and nothing here is a real threat."""
 import pytest
 
-from spyscan import powershell
+from spyscan import allowlist, powershell
 from spyscan.allowlist import Allowlist
 from spyscan.collectors import autostart_native as native
 from spyscan.collectors import services_tasks
-from spyscan.pipeline import build_findings
+from spyscan.pipeline import _script_payload, build_findings
 from spyscan.rules.ioc import IOCMatcher
 
 OTHER = {"signed": True, "verified": True, "trusted_ms": False, "signer": "CN=Other Company"}
@@ -31,6 +31,18 @@ def _look(facts, *, first_look, **kw):
 
 def _run_value(path, command=None):
     return native._mk("HKCU\\Run", path.name, str(path), command or str(path), native.RUN_ATTACK)
+
+
+@pytest.mark.parametrize("folder", [r"Tools\.", r"Tools\sub\..", "Tools"])
+@pytest.mark.parametrize("suffix", ["", '"'])
+def test_uncertain_image_keeps_risk_evidence_without_gaining_trust(monkeypatch, folder, suffix):
+    monkeypatch.setattr(allowlist, "PROXY_HOSTS", {"fixture.exe"})
+    image = f"C:\\{folder}\\fixture.exe{suffix}"
+    args = r"C:\ProgramData\sample.txt"
+    attrs = dict(image_path=image, launch_string=f"{image} {args}", trusted_ms=True)
+    assert not allowlist.microsoft_floor(attrs)[0]
+    assert allowlist.script_host_args(attrs) == [("fixture.exe", args)]
+    assert _script_payload(attrs)
 
 
 @pytest.mark.parametrize("engine", ["notepad.exe", "notepad", "VBScript"])

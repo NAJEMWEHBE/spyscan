@@ -247,12 +247,20 @@ def _command_view(attrs: dict) -> tuple[str, bool, list[str], list[CommandCut]]:
     return image, exact, commands, [_cut_launch(c, image) for c in commands]
 
 
-def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], CommandCut | None]]]:
+def _host_launches(
+    attrs: dict, *, for_risk: bool = False
+) -> tuple[str | None, list[tuple[set[str], CommandCut | None]]]:
     """(refusal, hosts). ``refusal`` says why the program itself cannot stand
     for what the signature verified (not named, unreadable, or outside the
     protected folders), else None. ``hosts`` is every launch that runs a script/proxy
     host, with the host's names; a launch whose program cannot be read is
-    listed with None (it may be one)."""
+    listed with None (it may be one). Only risk scoring may use unverified
+    basenames and arguments. They can never establish trust."""
+    def host_name(path: str | None, raw: str) -> str:
+        if path is None and for_risk:
+            path = expand_path(raw).lower().strip(' "').removesuffix("::$data").rstrip(". ")
+        return _exe_name(path or "")
+
     image, exact, _commands, launches = _command_view(attrs)
     target = str(attrs.get("signed_image") or "").strip() or image
     path = _win_path(target) if target else ""
@@ -265,15 +273,15 @@ def _host_launches(attrs: dict) -> tuple[str | None, list[tuple[set[str], Comman
     elif not _in_system_folders(path):
         refusal = REFUSED_OUTSIDE
     names = {_exe_name(str(attrs.get("original_filename") or "")),
-             _exe_name(path or ""), _exe_name(image_path or "")} - {""}
+             host_name(path, target), host_name(image_path, image)} - {""}
     image_host = _is_host(names)
     hosts: list[tuple[set[str], CommandCut | None]] = []
     for cut in launches:
         lpath = _win_path(cut.program) if cut.program else ""
-        if lpath is None:
+        if lpath is None and not for_risk:
             hosts.append((names, None))
             continue
-        lnames = {_exe_name(lpath)} - {""}
+        lnames = {host_name(lpath, cut.program)} - {""}
         if image_host or _is_host(lnames):
             hosts.append((names | lnames, cut))
     return refusal, hosts
@@ -324,7 +332,7 @@ def script_host_args(attrs: dict) -> list[tuple[str, str]]:
     is none. ``host`` is a PowerShell host's name when any name of the program
     is one. Used by first look (#18). Never raises."""
     try:
-        _refusal, hosts = _host_launches(attrs)
+        _refusal, hosts = _host_launches(attrs, for_risk=True)
         out = []
         for names, cut in hosts:
             if cut is None or not cut.args:
