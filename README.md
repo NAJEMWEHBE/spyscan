@@ -26,7 +26,7 @@ Three detection engines add points to **one score** per entity (each signal adds
 2. **signature/IOC** — known mercenary-spyware domains (matched against the Windows DNS cache: a connection to an IP resolved from a listed domain, or a cached lookup of one) + implant daemon names (Pegasus/Predator/Candiru, cited from Amnesty/Citizen Lab; most target phones, so on Windows they rarely fire), Authenticode signing, Windows Defender second-opinion,
 3. **behavioral** — temp-path / unsigned / no-parent / hidden-window or encoded PowerShell / live cam-mic / tripped decoys.
 
-Buckets: **ALERT ≥8 · REVIEW 4–7 · INFO <4.** A verified Microsoft signature floors a finding to INFO, with four exceptions: the signer must be Microsoft's own (not the *Hardware Compatibility Publisher* that signs third-party drivers); the entry must name its program, and that program must sit in the Windows, Program Files or Defender folders (a Microsoft program installed per user under AppData, such as OneDrive or Teams, is scored on its other signals, so a new one shows as REVIEW until it is in your baseline); the entry must run only itself (a program that can run other code, such as PowerShell, cmd or rundll32, given arguments, or a launch string reaching into temp/AppData, is not floored); and a known-bad signal (Defender hit / IOC name / tripped decoy) always overrides the floor (no signed-malware bypass). A new persistence entry (autostart, service, task, driver) scores +4, so it reaches REVIEW on its own; a new process or connection scores +3. Loopback/ephemeral connections are floored to benign so the report doesn't drown in churn.
+Buckets: **ALERT ≥8 · REVIEW 4–7 · INFO <4.** A verified Microsoft signature floors a finding to INFO, with three exceptions: the signer must be Microsoft's own (not the *Hardware Compatibility Publisher* that signs third-party drivers); the entry must run only itself (a script host such as PowerShell, cmd or rundll32 given arguments, or a launch string reaching into temp/AppData, is not floored); and a known-bad signal (Defender hit / IOC name / tripped decoy) always overrides the floor (no signed-malware bypass). A new persistence entry (autostart, service, task, driver) scores +4, so it reaches REVIEW on its own; a new process or connection scores +3. Loopback/ephemeral connections are floored to benign so the report doesn't drown in churn.
 
 ---
 
@@ -45,13 +45,13 @@ Your safety matters more than any scan result. Software that watches you can als
 
 ### Option A — packaged app (no Python needed)
 
-1. Download `SpyScan-v0.2.0-win64.zip` (one-folder build) or the single-file `SpyScan.exe`
-   from [Releases](https://github.com/NAJEMWEHBE/spyscan/releases).
+1. Download the `SpyScan-v…-win64.zip` (one-folder build) or the single-file `SpyScan.exe`
+   from the [latest release](https://github.com/NAJEMWEHBE/spyscan/releases/latest).
 2. Verify it against `SHA256SUMS` from the same release (or check its build provenance with
    `gh attestation verify SpyScan.exe --repo NAJEMWEHBE/spyscan`):
 
    ```powershell
-   Get-FileHash .\SpyScan-v0.2.0-win64.zip -Algorithm SHA256
+   Get-FileHash .\SpyScan-v*-win64.zip -Algorithm SHA256
    ```
 
 3. Unzip and run `SpyScan\SpyScan.exe` (or run the single-file `SpyScan.exe` directly). The exe is currently **unsigned**, so SmartScreen will warn
@@ -92,7 +92,7 @@ A baseline taken on a PC that is already being watched would record the spyware 
 .\.venv\Scripts\spyscan triage      # or the app's "First look (no baseline)" button
 ```
 
-It scores what is there now on absolute signals: every autostart, service, scheduled task and driver gets a signature check; one that is not proven Microsoft-signed, or is Microsoft-signed but refused the floor (its reason line says why), scores +2, and climbs to REVIEW or ALERT only with a second signal (unsigned, runs from temp/AppData, a script host such as PowerShell or rundll32 launching a payload from a user folder or the web, a known-bad indicator). A signed vendor tool alone stays INFO. It never writes `baseline.db`. Expect more to review than a baseline scan, and read the [safety notes](#if-you-think-someone-is-watching-you) first.
+It scores what is there now on absolute signals: every autostart, service, scheduled task and driver is scored, and the 150 most suspicious get a signature check (the result says how many were left out); one that is not proven Microsoft-signed scores +2, and climbs to REVIEW or ALERT only with a second signal (unsigned, runs from temp/AppData, a script host such as PowerShell or rundll32 launching a payload from a user folder or the web, a known-bad indicator). A signed vendor tool alone stays INFO. It never writes `baseline.db`. Expect more to review than a baseline scan, and read the [safety notes](#if-you-think-someone-is-watching-you) first.
 
 ### Standalone app
 
@@ -220,6 +220,7 @@ expect those to appear from two sources.
 
 ## Honest limits
 
+- For a scheduled task or a service, a Microsoft signature is judged on the program alone, not on what its command tells it to do: a task that has PowerShell run a hidden script can show as INFO. Look through Task Scheduler yourself if you suspect one.
 - **Usermode scanner, not a kernel EDR.** Advanced/zero-click implants can hide from usermode enumeration. A clean result is **not** proof the device is clean.
 - **Autostart coverage is a subset**, not the full ASEP surface — see [Autostart coverage](#autostart-coverage-what-it-checks-and-what-it-does-not) for exactly which locations go unchecked and how to close the gap.
 - IOC feeds go stale fast (actors rotate infra) — that's why baseline-diff + behavior carry the weight, not signatures alone.

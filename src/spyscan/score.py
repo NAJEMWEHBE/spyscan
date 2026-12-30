@@ -109,15 +109,8 @@ def score_fact(f: Fact) -> dict:
     if a.get("first_look") and f.kind in _PERSISTENCE_KINDS:
         # first look (audit #18): no baseline, so nothing is "new"; a persistence
         # entry not proven Microsoft-signed (those floored above) is the base
-        # signal, and only climbs to REVIEW with a second one (unsigned, temp...).
-        # A Microsoft-signed entry the floor refused says why instead (the
-        # allowlist owns that wording): its binary IS proven, its command is not.
-        why = a.get("floor_refused") or "persistence entry not proven Microsoft-signed"
-        add(2, f"{why} (first look, no baseline)")
-    elif a.get("floor_refused"):
-        # a baseline scan: the refusal adds no points (the signals below do), but the
-        # user must see why a Microsoft-signed entry is scored like any other program
-        reasons.append(f"{a['floor_refused']}, so it is scored like any other program")
+        # signal, and only climbs to REVIEW with a second one (unsigned, temp...)
+        add(2, "persistence entry not proven Microsoft-signed (first look, no baseline)")
     if a.get("script_payload"):
         add(3, "script/proxy host launches a payload from a user-writable or remote place")
     if a.get("is_new"):
@@ -127,6 +120,9 @@ def score_fact(f: Fact) -> dict:
             add(3, "new since baseline")
     if a.get("signed") is False or a.get("verified") is False:
         add(2, "unsigned / unverified binary")
+    if a.get("signature_unanswered"):
+        # no points (a failed check must score like no check), but never silent
+        reasons.append("its signature check gave no answer, so it stays unchecked")
     if a.get("from_temp"):
         # +3 (not the plan's +2): execution from %TEMP%/AppData is a strong,
         # well-cited signal (GROUNDING-BRIEF s2) and the plan's own Task-12 test

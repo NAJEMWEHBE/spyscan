@@ -12,6 +12,7 @@ argument so tests can repoint them via tmp_path, exactly like the CLI tests do.
 from __future__ import annotations
 import glob
 import socket
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ from spyscan.finding import Finding
 from spyscan.score import Bucket
 from spyscan.rules.ioc import IOCMatcher
 from spyscan.allowlist import Allowlist
+from spyscan.collectors import autoruns as _autoruns
 from spyscan.report.json_out import render_json
 from spyscan.report.html import render_html
 from spyscan.resources import (resource_dir, bundle_dir, app_base, is_frozen,
@@ -47,6 +49,23 @@ def _root(root: Path | None) -> Path:
     live module ``ROOT`` read AT CALL TIME (so a test that monkeypatches
     ``service.ROOT`` takes effect even for callers that pass nothing)."""
     return Path(root) if root is not None else ROOT
+
+
+def storage_error(err: Exception, root: Path | None = None) -> str:
+    """What a file or database error means for the user, naming the folder
+    spyscan writes to, with advice only where the fault is known."""
+    folder = _root(root)
+    if isinstance(err, sqlite3.DatabaseError) and not isinstance(err, sqlite3.OperationalError):
+        return (f"baseline.db is damaged ({err}). Delete {folder / 'baseline.db'} and set a "
+                "new baseline on a machine you trust.")
+    if isinstance(err, sqlite3.OperationalError) and "locked" in str(err):
+        advice = " Close the other program that is using it, then try again."
+    elif isinstance(err, (PermissionError, sqlite3.OperationalError)):
+        advice = (" Close any program that is using it, or run it from a folder you can write to, "
+                  "such as one inside Documents.")
+    else:
+        advice = ""
+    return f"could not read or write its files in {folder}: {err}.{advice}"
 
 
 def indicators_dir(root: Path | None = None) -> Path:
@@ -114,6 +133,12 @@ def canary_state_path(root: Path | None = None) -> Path:
     return canary.default_state_path(_root(root))
 
 
+# What the user calls the part a collector covers.
+_PART = {"canary": "decoys", "services_tasks": "services and tasks", "netconns": "connections",
+         "autostart_native": "autostart entries", "autoruns": "autostart entries",
+         "consentstore": "camera and microphone use"}
+
+
 def collect_all(ctx: ScanContext, log=print) -> list:
     """Run every collector; a single failing collector must not kill the scan.
 
@@ -130,6 +155,9 @@ def collect_all(ctx: ScanContext, log=print) -> list:
             facts += c.collect(ctx)
         except Exception as e:  # one collector failing must not kill the scan
             log(f"  [warn] collector {c.name} failed: {e}")
+            # autorunsc is an optional extra; without it the native collector runs
+            if c.name != "autoruns" or _autoruns.autorunsc_available():
+                ctx.problems.append(f"{_PART.get(c.name, c.name)}: {e}")
     return facts
 
 
@@ -152,8 +180,9 @@ def _summary(findings: list[Finding]) -> dict:
     review = sum(1 for f in findings if f.bucket == Bucket.REVIEW)
     info = sum(1 for f in findings if f.bucket == Bucket.INFO)
     allowlisted = sum(1 for f in findings if f.fact.attrs.get("allowlisted"))
+    unchecked = sum(1 for f in findings if f.fact.attrs.get("signature_unanswered"))
     return {"alert": alert, "review": review, "info": info,
-            "allowlisted": allowlisted, "total": len(findings)}
+            "allowlisted": allowlisted, "unchecked": unchecked, "total": len(findings)}
 
 
 def _live_dns():
@@ -171,8 +200,8 @@ def run_scan(root: Path | None = None, db: Path | None = None, *,
 
     Returns:
       {
-        "meta": {"host", "when"},
-        "summary": {"alert","review","info","allowlisted","total"},
+        "meta": {"host", "when"},   # + "not_checked": [...] if anything was left out
+        "summary": {"alert","review","info","allowlisted","unchecked","total"},
         "findings": [...ALL findings, every bucket...],
         "report_html_path": str,
         "report_json_path": str,
@@ -196,15 +225,16 @@ def run_scan(root: Path | None = None, db: Path | None = None, *,
     if not base:
         raise RuntimeError("no baseline yet - run a baseline first")
 
-    current, kw = _scan_inputs(root, collect, log, enable_defender, ind,
-                               allowlist_file, dns)
-    findings = build_findings(base, current, max_enrich=50, **kw)
-    return _write_reports(root, findings, {})
+    current, gaps, kw = _scan_inputs(root, collect, log, enable_defender, ind,
+                                     allowlist_file, dns)
+    findings = build_findings(base, current, max_enrich=SCAN_LIMIT, **kw)
+    return _write_reports(root, findings, _with_limit(gaps, findings, "a scan", SCAN_LIMIT))
 
 
 def _scan_inputs(root, collect, log, enable_defender, ind, allowlist_file, dns):
     """Collect, then load everything build_findings needs (shared by scan and
-    first look). Returns (current facts, build_findings keyword args)."""
+    first look). Returns (current facts, meta naming what could not be checked,
+    build_findings keyword args)."""
     ctx = ScanContext(root=root, now=time.time())
     current = collect(ctx) if collect is not None else collect_all(ctx, log=log)
     ioc = IOCMatcher.from_dir(ind if ind is not None else indicators_dir(root))
@@ -218,8 +248,24 @@ def _scan_inputs(root, collect, log, enable_defender, ind, allowlist_file, dns):
     # of the most-suspicious files it actually scans (defender_max).
     # The DNS cache maps remote IPs back to names for the domain IOC list (#13).
     cache = dns() if dns is not None else _live_dns()
-    return current, {"ioc": ioc, "allowlist": allowlist, "log": log, "dns": cache,
-                     "defender": _defender.scan_file if enable_defender else None}
+    gaps = {"not_checked": list(ctx.problems)} if ctx.problems else {}
+    return current, gaps, {"ioc": ioc, "allowlist": allowlist, "log": log, "dns": cache,
+                           "defender": _defender.scan_file if enable_defender else None}
+
+
+# Signature checks per run, most suspicious first: each one starts a PowerShell.
+SCAN_LIMIT = 50
+FIRST_LOOK_LIMIT = 150
+
+
+def _with_limit(gaps: dict, findings: list[Finding], run: str, limit: int) -> dict:
+    """``gaps`` plus how many entries the signature limit left out, if any."""
+    n = sum(1 for f in findings if f.fact.attrs.get("signature_over_limit"))
+    if not n:
+        return gaps
+    said = (f"the signature{'' if n == 1 else 's'} of {n} entr{'y' if n == 1 else 'ies'} "
+            f"({run} checks the {limit} most suspicious)")
+    return {**gaps, "not_checked": [*gaps.get("not_checked", []), said]}
 
 
 FIRST_LOOK_MODE = "first look (no baseline)"
@@ -234,11 +280,12 @@ def run_triage(root: Path | None = None, *, collect=None, log=print,
     report files as run_scan, with meta["mode"] set; never touches baseline.db.
     """
     root = _root(root)
-    current, kw = _scan_inputs(root, collect, log, enable_defender, ind,
-                               allowlist_file, dns)
+    current, gaps, kw = _scan_inputs(root, collect, log, enable_defender, ind,
+                                     allowlist_file, dns)
     # every persistence image is a signature candidate here, so the cap is higher
-    findings = build_findings([], current, max_enrich=150, first_look=True, **kw)
-    return _write_reports(root, findings, {"mode": FIRST_LOOK_MODE})
+    findings = build_findings([], current, max_enrich=FIRST_LOOK_LIMIT, first_look=True, **kw)
+    return _write_reports(root, findings, {"mode": FIRST_LOOK_MODE, **_with_limit(
+        gaps, findings, "a first look", FIRST_LOOK_LIMIT)})
 
 
 def _write_reports(root: Path, findings: list[Finding], extra_meta: dict) -> dict:

@@ -15,6 +15,9 @@ _NO_VERDICT = frozenset({"", "notsupportedfileformat"})
 _UNKNOWN = {"signed": None, "verified": None, "status": "error",
             "signer": "", "trusted_ms": False}
 
+# The file is there, but its check timed out or could not open it.
+UNANSWERED = "unanswered"
+
 
 def parse_status(line: str) -> dict:
     """line = '<Status>|<SignerSubject>' from Get-AuthenticodeSignature."""
@@ -72,4 +75,6 @@ def authenticode(path: str) -> dict:         # impure edge
           "\"$($s.Status)|$($s.SignerCertificate.Subject)\"")
     out = powershell.run(ps, target, timeout=20)
     # A timeout / PowerShell error comes back as b"" -> parse_status('') -> unknown.
-    return parse_status(out.decode("utf-8-sig", errors="replace").strip())
+    verdict = parse_status(out.decode("utf-8-sig", errors="replace").strip())
+    # still unknown to the scoring, but the user is told (service._summary)
+    return {**verdict, "status": UNANSWERED} if verdict["status"] == "unknown" else verdict

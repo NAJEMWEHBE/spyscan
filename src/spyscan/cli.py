@@ -1,6 +1,8 @@
 # src/spyscan/cli.py
 from __future__ import annotations
 import argparse
+import sqlite3
+import sys
 from pathlib import Path
 from spyscan import service
 from spyscan.allowlist import Allowlist
@@ -37,6 +39,15 @@ def _print_result(result):
     s = result["summary"]
     print(f"findings: {s['total']}  ALERT: {s['alert']}  "
           f"REVIEW: {s['review']}  allowlisted: {s['allowlisted']}")
+    for gap in result.get("meta", {}).get("not_checked", ()):
+        print(f"  WARNING: not checked: {gap}")
+    if s.get("unchecked"):
+        n = s["unchecked"]
+        print(f"  WARNING: {n} entr{'y' if n == 1 else 'ies'} gave no answer to the signature "
+              "check and stay unchecked:")
+        for f in findings:
+            if f.fact.attrs.get("signature_unanswered"):
+                print(f"    {f.fact.label}")
     # Surface the actionable set (bucket owns 'which buckets we show'); findings
     # are already score-desc, so ALERT rows (>=8) precede REVIEW rows (4-7). The
     # bucket labels itself, so a new actionable bucket needs no change here.
@@ -116,11 +127,21 @@ def cmd_canary(args):
 
     if args.canary_cmd == "clear":
         res = canary.clear(state)
-        print(f"removed {len(res['removed'])} canary file(s); state cleared")
+        print(f"removed {len(res['removed'])} canary file(s)"
+              + ("" if res["failed"] else "; state cleared"))
         for p in res["removed"]:
             print(f"  removed: {p}")
         if res["missing"]:
-            print(f"  ({len(res['missing'])} already gone)")
+            print(f"  {len(res['missing'])} not found (deleted, or on a disk that is not "
+                  "connected) and no longer watched:")
+            for p in res["missing"]:
+                print(f"    {p}")
+        if res["failed"]:
+            print(f"  WARNING: {len(res['failed'])} could not be removed (in use, or no "
+                  "permission); still tracked, so run this again later:")
+            for p in res["failed"]:
+                print(f"    {p}")
+            return 1
         return 0
 
     return 0
@@ -162,7 +183,11 @@ def main(argv=None):
     can_sub.add_parser("clear", help="remove decoy files + state")
 
     args = p.parse_args(argv)
-    return args.func(args) or 0
+    try:
+        return args.func(args) or 0
+    except (OSError, sqlite3.Error) as e:
+        print(f"spyscan: {service.storage_error(e)}", file=sys.stderr)
+        return 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

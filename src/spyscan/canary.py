@@ -23,10 +23,13 @@ All I/O is parameterised (targets, state_path, now) so the module is unit
 -testable without touching real user directories or the wall clock.
 """
 from __future__ import annotations
+import contextlib
 import hashlib
 import json
+import math
 import os
 import random
+import tempfile
 from pathlib import Path
 
 from spyscan.resources import app_base
@@ -41,6 +44,7 @@ ATIME_NOTE = ("atime (last-access) is unreliable on Windows: NTFS last-access "
               "updates may be disabled or system-managed depending on config; "
               "rely on hash/mtime/size/missing")
 _ATIME_TOLERANCE_S = 2.0
+_NO_TIME = 2.0 ** 40        # later than any file time: a time that was never recorded
 
 # Decoy bait: generic and RANDOM per deploy (audit #15). Fixed names and bytes
 # would let an implant recognise spyscan's decoys and skip them, and bait in a
@@ -182,13 +186,20 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
     A second deploy ADDS to the existing state (audit #8): decoys planted earlier
     stay tracked, so check() still watches them and clear() still removes them.
 
+    The list is saved before anything is planted, so a folder that cannot be
+    written to raises with no decoy on disk; if the save after planting fails,
+    the new decoys are removed again. One that is in use then goes on the list
+    after all, or, if even that cannot be saved, is named in the error.
+
     Returns a summary dict: {planted, state_path, canaries:[paths...], skipped}.
     """
     targets = [Path(t) for t in (targets if targets is not None else _default_targets())]
     state_path = Path(state_path) if state_path is not None else default_state_path()
     rng = rng if rng is not None else random.SystemRandom()
     names = list(names) if names is not None else default_names(rng)
-    previous = (_load_state(state_path) or {}).get("canaries") or []
+    before = _load_state_strict(state_path)
+    previous = before.get("canaries") or []
+    _save_state(state_path, {**before, "canaries": list(previous)})
     tracked = {str(r.get("path", "")).lower() for r in previous}
 
     records: list[dict] = []
@@ -207,19 +218,47 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
                 skipped.append(str(dest) + (" (already a decoy)"
                                             if str(dest).lower() in tracked else ""))
                 continue
-            body = _bait_for(_kind_of(nm), rng)
+            body = _bait_for(_kind_of(nm), rng).replace("\n", os.linesep).encode("utf-8")
             try:
-                dest.write_text(body, encoding="utf-8")
+                fh = dest.open("xb")          # x: never a file that appeared meanwhile
+            except Exception:
+                skipped.append(str(dest) + " (write failed)")
+                continue
+            try:
+                with fh:
+                    fh.write(body)
                 # _record hashes then pins mtime/atime to `now`, giving check()
                 # a stable baseline independent of filesystem-clock skew.
                 records.append(_record(dest, now))
             except Exception:
-                skipped.append(str(dest) + " (write failed)")
+                try:
+                    dest.unlink()
+                    skipped.append(str(dest) + " (write failed)")
+                except OSError:
+                    # still there: keep it on the list. Its times could not be read,
+                    # so only its size and content can trip it.
+                    records.append({"path": str(dest), "planted_at": now, "size": len(body),
+                                    "sha256": hashlib.sha256(body).hexdigest(),
+                                    "mtime": _NO_TIME, "atime": _NO_TIME})
 
     state = {"canaries": list(previous) + records, "deployed_at": now,
              "atime_note": ATIME_NOTE}
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    try:
+        _save_state(state_path, state)
+    except OSError as e:
+        left = []
+        for r in records:
+            try:
+                Path(r["path"]).unlink(missing_ok=True)
+            except OSError:
+                left.append(r)
+        if left:
+            try:
+                _save_state(state_path, {**before, "canaries": list(previous) + left})
+            except OSError:
+                raise OSError(f"{e}. These decoys are in use and not on the list, so delete them "
+                              f"yourself: {', '.join(r['path'] for r in left)}") from e
+        raise
 
     return {"planted": len(records),
             "state_path": str(state_path),
@@ -227,20 +266,72 @@ def deploy(targets: list[Path] | None = None, state_path: Path | None = None,
             "skipped": skipped}
 
 
-def _load_state(state_path: Path) -> dict | None:
+class DamagedStateError(OSError):
+    """The decoy list exists but cannot be read, so nobody knows which files are
+    decoys. It is left as it is: it is the only record of where they are."""
+
+    def __init__(self, state_path: Path):
+        super().__init__(f"the decoy list {state_path} is damaged and was left as it is. "
+                         "Look for the decoys on the Desktop, in Documents and in the app's "
+                         "canaries folder, then delete that file")
+
+
+def _load_state_strict(state_path: Path) -> dict:
+    """The state, {} when there is no state file, DamagedStateError when there
+    is one that makes no sense, another OSError when it cannot be opened."""
     try:
-        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
+        data = _parse_state(Path(state_path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        # held or not permitted: the list itself may be fine, so never "delete it"
+        raise OSError(f"the decoy list {state_path} could not be read ({e.strerror or e}). "
+                      "Close the program that is using it, then try again") from e
+    except (ValueError, RecursionError):
+        data = None
+    if data is None:
+        raise DamagedStateError(state_path)
     return data
 
 
+def _save_state(state_path: Path, state: dict) -> None:
+    """Write the state in one step: a failure part-way leaves the old file whole."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state_path.parent,
+                                         prefix=state_path.name + ".", suffix=".tmp", delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(state, stream, indent=2, allow_nan=False)
+        os.replace(tmp, state_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _parse_state(text: str) -> dict | None:
+    """The state a file holds, or None when a row lacks what check() and clear()
+    read. ValueError when it is not JSON at all."""
+    def measurement(value) -> bool:
+        return type(value) is int or (type(value) is float and math.isfinite(value))
+
+    def usable(rec) -> bool:
+        return (isinstance(rec, dict) and isinstance(rec.get("path"), str) and bool(rec["path"])
+                and isinstance(rec.get("sha256"), str)
+                and all(measurement(rec.get(k)) for k in ("size", "mtime", "atime")))
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("canaries", [])
+    return data if isinstance(rows, list) and all(map(usable, rows)) else None
+
+
 def tracked_paths(state_path: Path | None = None) -> list[str]:
-    """Paths of every decoy the state file tracks ([] when none deployed)."""
+    """Paths of every decoy the state file tracks ([] when none deployed).
+    Raises like _load_state_strict when nobody can tell."""
     state_path = Path(state_path) if state_path is not None else default_state_path()
-    data = _load_state(state_path) or {}
+    data = _load_state_strict(state_path)
     return [str(r["path"]) for r in data.get("canaries") or [] if r.get("path")]
 
 
@@ -252,12 +343,13 @@ def check(state_path: Path | None = None, now: float = 0.0) -> list[dict]:
 
     tripped is True if the file is missing OR its sha256/size/mtime changed, OR
     its atime advanced beyond a small tolerance (the atime branch is flagged as
-    unreliable on Windows -- see ATIME_NOTE). An absent/unreadable state file
-    yields an empty list (nothing deployed == nothing to check, zero noise).
+    unreliable on Windows -- see ATIME_NOTE). An absent state file yields an
+    empty list (nothing deployed == nothing to check, zero noise); one that
+    cannot be read raises (_load_state_strict): "no decoys" would be untrue.
     """
     state_path = Path(state_path) if state_path is not None else default_state_path()
-    data = _load_state(state_path)
-    if not data or not data.get("canaries"):
+    data = _load_state_strict(state_path)
+    if not data.get("canaries"):
         return []
 
     out: list[dict] = []
@@ -319,28 +411,39 @@ def check(state_path: Path | None = None, now: float = 0.0) -> list[dict]:
 
 
 def clear(state_path: Path | None = None) -> dict:
-    """Remove every planted canary file + the state file itself.
+    """Remove every planted canary file, then the state file itself.
 
-    Safe to call when nothing was deployed (missing/unreadable state -> no-op).
-    Returns {removed:[paths...], missing:[paths...]} for reporting.
+    Safe to call when nothing was deployed (no state file -> no-op). Raises
+    DamagedStateError, touching nothing, when the state cannot be read, and
+    OSError when the decoys are gone but the state file could not be deleted.
+    A decoy that is still there but could not be deleted (open in another
+    program, no permission) is ``failed``, not ``missing``: it stays in the state
+    file, so check() still watches it and a later clear() can still remove it.
+    Returns {removed:[paths...], missing:[paths...], failed:[paths...]}.
     """
     state_path = Path(state_path) if state_path is not None else default_state_path()
-    data = _load_state(state_path)
+    data = _load_state_strict(state_path)
     removed: list[str] = []
     missing: list[str] = []
+    failed: list[dict] = []
     if data and data.get("canaries"):
         for rec in data["canaries"]:
             p = Path(rec["path"])
             try:
-                if p.exists():
-                    p.unlink()
-                    removed.append(str(p))
-                else:
-                    missing.append(str(p))
+                p.unlink()
+                removed.append(str(p))
+            except FileNotFoundError:
+                missing.append(str(p))      # or its disk is away: callers name it
             except Exception:
-                missing.append(str(p) + " (unlink failed)")
+                failed.append(rec)
+    if failed:
+        _save_state(state_path, {**data, "canaries": failed})
+        return {"removed": removed, "missing": missing,
+                "failed": [str(Path(r["path"])) for r in failed]}
     try:
-        Path(state_path).unlink()
-    except Exception:
-        pass
-    return {"removed": removed, "missing": missing}
+        state_path.unlink(missing_ok=True)
+    except OSError as e:
+        raise OSError(f"the decoys were removed, but their list {state_path} could not be "
+                      f"deleted ({e.strerror or e}). Until it is, they show as tripped: close "
+                      "the program using it and clear again") from e
+    return {"removed": removed, "missing": missing, "failed": []}
