@@ -4,11 +4,12 @@ import re
 import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pefile
 import pytest
 
-from spyscan import powershell, service
+from spyscan import pipeline, powershell, service
 from spyscan.allowlist import Allowlist, host_name
 from spyscan.collectors import autoruns, services_tasks
 from spyscan.collectors import autostart_native as native
@@ -334,6 +335,34 @@ def test_a_path_longer_than_windows_allows_is_not_looked_up(monkeypatch):
     monkeypatch.setenv("SPYSCAN_X", "x" * 30_000)
     monkeypatch.setattr(signature.os.path, "isfile", lambda p: len(p) > 32_767 and pytest.fail("looked up"))
     assert signature.files_named("C:\\" + "%SPYSCAN_X%" * 2 + "\\a.exe") == []
+
+
+@windows
+def test_one_file_spelled_two_ways_is_one_scan(tmp_path):
+    (tmp_path / "Kit.exe").write_bytes(b"x")
+    rows = f'\\T0,"{tmp_path / "Kit.exe"}"\r\n\\T1,"{tmp_path / "KIT.EXE"}"\r\n'
+    asked = []
+
+    def defender(p):
+        asked.append(p)
+        return {"defender_hit": True, "threat": "X", "scanned": True}
+    found = build_findings([], services_tasks._parse_tasks(f"TaskName,Task To Run\r\n{rows}".encode()),
+                           IOCMatcher([], []), signer=lambda p: MS, allowlist=Allowlist(), log=lambda *a: None,
+                           defender=defender, defender_max=1)
+    assert len(asked) == 1 and all(f.fact.attrs["defender_hit"] for f in found)
+
+
+def test_files_without_an_id_are_told_apart_by_name(tmp_path, monkeypatch):
+    # some network drives give every file the id 0
+    monkeypatch.setattr(pipeline.os, "stat", lambda p: SimpleNamespace(st_dev=1, st_ino=0))
+    assert pipeline._file_id("a.exe") != pipeline._file_id("b.exe")
+
+
+def test_a_signer_that_fails_is_said_to_have_given_no_answer(monkeypatch):
+    def fails(p):
+        raise OSError("odd")
+    monkeypatch.setattr(signature, "authenticode", fails)
+    assert pipeline._default_signer("a.exe")["status"] == signature.UNANSWERED
 
 
 def test_defender_answers_for_the_very_file_it_was_given(tmp_path):

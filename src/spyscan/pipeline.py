@@ -1,6 +1,7 @@
 # src/spyscan/pipeline.py
 from __future__ import annotations
 import itertools
+import os
 import re
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
@@ -147,17 +148,28 @@ def _worst_signature(files: list[str], signer) -> tuple[str, dict]:
     return path, {**sig, "file_names": sorted(names)} if names else sig
 
 
-def _defender_says(files: list[str], defender, answers: dict[str, dict]) -> dict:
+def _file_id(path: str):
+    """The file itself: one file has many spellings, and two files can differ in a letter
+    that lower() makes the same."""
+    try:
+        s = os.stat(path)
+    except (OSError, ValueError):
+        return path
+    return (s.st_dev, s.st_ino) if s.st_ino else path       # some network drives give no id
+
+
+def _defender_says(files: list[str], defender, answers: dict) -> dict:
     """Defender's answer for every file an entry can mean: the first hit counts.
     ``answers`` keeps what it said, so a file many entries run is scanned once."""
     said = {"defender_hit": False, "threat": "", "scanned": len(files) <= _MAX_FILES}
     for p in files[:_MAX_FILES]:
-        if p not in answers:
+        this = _file_id(p)
+        if this not in answers:
             try:
-                answers[p] = defender(p)
+                answers[this] = defender(p)
             except Exception:
-                answers[p] = {"scanned": False}
-        dv = answers[p]
+                answers[this] = {"scanned": False}
+        dv = answers[this]
         if dv.get("defender_hit"):
             return dv
         said["scanned"] &= dv.get("scanned") is not False
@@ -398,7 +410,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
     # Defender is opt-in AND heavy (per-file MpCmdRun ~2 min), so it is capped hard
     # at defender_max -- the most-suspicious candidates first (list is score-desc).
     defender_used = defender_skipped = 0
-    defender_answers: dict[str, dict] = {}
+    defender_answers: dict = {}
     for fd in candidates:
         # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
         # Defender see the same file the signer does (audit #10)
@@ -439,7 +451,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # since each scan is ~2 min. Candidates are score-desc, so the cap keeps the
         # most-suspicious first.
         if defender is not None:
-            new = any(p not in defender_answers for p in files[:_MAX_FILES])
+            new = any(_file_id(p) not in defender_answers for p in files[:_MAX_FILES])
             if defender_used < defender_max or not new:
                 dv = _defender_says(files, defender, defender_answers)
                 for k in _DEFENDER_ATTRS:
