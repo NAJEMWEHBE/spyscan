@@ -15,6 +15,8 @@ import ctypes
 import ntpath
 import subprocess
 
+import psutil
+
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -24,6 +26,31 @@ def is_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except AttributeError:                       # not Windows: tests only
         return True
+
+
+def _session_of(pid: int | None) -> int:
+    """The Windows sign-in session of a process (None: this one), or -1."""
+    k = ctypes.windll.kernel32
+    out = ctypes.c_ulong()
+    return out.value if k.ProcessIdToSessionId(k.GetCurrentProcessId() if pid is None else pid,
+                                               ctypes.byref(out)) else -1
+
+
+def other_desktop_user() -> str:
+    """Who is signed in at this desktop, if spyscan runs as someone else ('' if not).
+
+    "Run as administrator" with another account's password does that: HKCU and the
+    user folders are then that account's, not those of the person at the screen."""
+    try:
+        me, session = psutil.Process().username(), _session_of(None)
+        for p in psutil.process_iter(["pid", "name", "username"]):
+            user = p.info["username"]
+            if ((p.info["name"] or "").lower() == "explorer.exe" and user
+                    and user.lower() != me.lower() and _session_of(p.info["pid"]) == session):
+                return user
+    except (psutil.Error, OSError, AttributeError):
+        pass
+    return ""
 
 
 def system_tool(*parts: str) -> str:

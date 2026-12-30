@@ -97,6 +97,17 @@ def allowlist_path(root: Path | None = None) -> Path:
     return _root(root) / "config" / "allowlist.json"
 
 
+def allowlist_edit_path(root: Path | None = None) -> Path:
+    """The allowlist file to tell the user about: one that outlives the app.
+
+    The one-file build unpacks its bundled copy into a temp folder that is deleted
+    on exit, so there it is the copy next to the exe, even before it exists."""
+    active = allowlist_path(root)
+    if is_frozen() and not active.is_relative_to(app_base()):
+        return app_base() / "config" / "allowlist.json"
+    return active
+
+
 def dev_self_globs() -> list[str]:
     """Allowlist globs for spyscan's OWN interpreter when run from source in a venv.
 

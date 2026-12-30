@@ -27,6 +27,7 @@ def pc(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "ROOT", tmp_path)
     monkeypatch.setattr(autoruns, "_resolve_autorunsc", lambda: tmp_path / "autorunsc64.exe")
     monkeypatch.setattr(service, "COLLECTORS", [native.AutostartNativeCollector()])
+    monkeypatch.setattr(native, "other_desktop_user", lambda: "")
     monkeypatch.setattr(native, "_gather_run", lambda *a: [])
     monkeypatch.setattr(native, "_gather_winlogon", lambda *a: [])
     monkeypatch.setattr(native, "_startup_dirs", lambda: [("user", str(tmp_path / "startup"))])
@@ -277,7 +278,8 @@ def test_tasks_only_an_administrator_can_see_are_named(pc, monkeypatch):
     _task_list(monkeypatch, admin=False)
     gaps, clean = _first_look(pc)
     assert gaps == ["scheduled tasks that only an administrator can see: "
-                    "run SpyScan as administrator to include them, then set a new baseline"]
+                    "run SpyScan as administrator to include them. They count as new until "
+                    "you set a new baseline, so only do that on a PC you trust"]
     assert not clean
 
 

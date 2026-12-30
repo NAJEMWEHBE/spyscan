@@ -32,6 +32,7 @@ from __future__ import annotations
 import csv, io, os
 from spyscan import powershell
 from spyscan.facts import Fact, make_key
+from spyscan.proc import other_desktop_user
 from spyscan.collectors.base import NO_MORE_ITEMS, Collector, ScanContext, exe_from_command, is_tempish
 from spyscan.collectors.autoruns import autorunsc_available
 
@@ -365,6 +366,10 @@ class AutostartNativeCollector(Collector):
     name = "autostart_native"
 
     def gather(self, ctx: ScanContext) -> dict:
+        user = other_desktop_user()
+        if user:                                 # HKCU here is not theirs
+            ctx.problems.append(f"the autostart entries and camera or microphone use of {user}, "
+                                "who is signed in: SpyScan runs as another account")
         return gather(ctx.problems)
 
     def parse(self, raw) -> list[Fact]:

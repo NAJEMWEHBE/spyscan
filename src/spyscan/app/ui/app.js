@@ -93,6 +93,7 @@ async function refreshStatus() {
       `<span class="muted">(${c.path_globs||0} paths, ${c.signers||0} signers, ` +
       `${c.sha256||0} hashes, ${c.entity_keys||0} keys)</span>`;
     $("allowlistPath").textContent = s.allowlist.path || "config/allowlist.json";
+    $("allowlistVerb").textContent = s.allowlist.exists === false ? "Create" : "Edit";
   }
 
   // report button enabled only if a scan has run

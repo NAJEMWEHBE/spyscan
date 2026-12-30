@@ -70,8 +70,8 @@ def _last_scan_meta(root: Path) -> dict | None:
 
 def _allowlist_info(root: Path) -> dict:
     """Allowlist file path + per-rule counts for the UI note."""
-    path = service.allowlist_path(root)
-    al = Allowlist.load(path)
+    al = Allowlist.load(service.allowlist_path(root))
+    path = service.allowlist_edit_path(root)
     return {"path": str(path),
             "exists": path.exists(),
             "builtins": al.builtin_rules(),

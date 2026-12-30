@@ -68,9 +68,10 @@ _DONE = "spyscan-done"
 def query(script: str, data=None, *, timeout: float = 60) -> tuple[bytes, bool]:
     """``run``, plus whether the script reached its end: (output, finished).
 
-    Empty output alone cannot tell "nothing found" from "it failed". Give the
-    command that matters ``-ErrorAction Stop``, so its failure ends the script
-    before the closing mark."""
-    out = run(f"{script}; '{_DONE}'", data, timeout=timeout).rstrip()
+    Empty output alone cannot tell "nothing found" from "it failed". Any error ends
+    the script before the closing mark. A command that cannot be found or loaded
+    needs the preference: its own ``-ErrorAction`` is never read."""
+    out = run(f"$ErrorActionPreference = 'Stop'; {script}; '{_DONE}'", data,
+              timeout=timeout).rstrip()
     finished = out.endswith(_DONE.encode("ascii"))
     return (out[:-len(_DONE)] if finished else out), finished
