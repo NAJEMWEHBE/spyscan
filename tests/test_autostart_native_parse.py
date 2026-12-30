@@ -9,6 +9,8 @@ collector's correctness hinges on:
 from __future__ import annotations
 import pytest
 
+from spyscan.collectors.base import ScanContext
+
 from spyscan.collectors import COLLECTORS, autostart_native as an
 from spyscan.collectors.autostart_native import (
     _exe_from_command, _parse_run, _parse_winlogon, _parse_startup, _parse_wmi, parse,
@@ -42,7 +44,12 @@ def test_collector_registered():
     ("C:\\x\\a.exe,d\\b.exe -q", "C:\\x\\a.exe,d\\b.exe"),
     ("C:\\x\\a.exe;d\\b.exe", "C:\\x\\a.exe;d\\b.exe"),
     ("C:\\x\\a.exe\u00a0d\\b.exe -q", "C:\\x\\a.exe\u00a0d\\b.exe"),
-    ("a.exe; b.exe", "a.exe"),
+    ("C:\\x\\a.exe;", "C:\\x\\a.exe"),
+    ("C:\\x\\a.exe, d\\b.exe", "C:\\x\\a.exe, d\\b.exe"),
+    # a bare program name: the first .exe belongs to what it is told to run
+    ("powershell -w hidden -c C:\\x\\a.exe", "powershell"),
+    ("cmd /c C:\\x\\a.exe -q", "cmd"),
+    ("%ComSpec% /c C:\\x\\a.exe", "%ComSpec%"),
 ])
 def test_exe_from_command(cmd, expected):
     assert _exe_from_command(cmd) == expected
@@ -238,6 +245,11 @@ def test_native_autostart_not_penalized_as_unsigned():
 
 # --- design invariant: steps aside when a user autorunsc exists -------------
 
-def test_gather_steps_aside_when_autorunsc_available(monkeypatch):
-    monkeypatch.setattr(an, "autorunsc_available", lambda: True)
-    assert an.gather() == {}      # no native sweep -> autoruns covers it, no double-report
+@pytest.mark.parametrize("covered", [True, False])
+def test_it_steps_aside_only_once_autorunsc_was_started(monkeypatch, tmp_path, covered):
+    monkeypatch.setattr(an, "gather", lambda problems: {"run": ["swept"]})
+    monkeypatch.setattr(an, "other_desktop_user", lambda: "")
+    ctx = ScanContext(root=tmp_path, now=0.0)
+    if covered:
+        ctx.covered.add("autostart")
+    assert an.AutostartNativeCollector().gather(ctx) == ({} if covered else {"run": ["swept"]})

@@ -16,7 +16,7 @@ spyscan build cannot bundle it. This collector reimplements the *high-value* aut
 It is deliberately a SUBSET of what ``autorunsc -a *`` sweeps (63 populated locations on
 the Windows 11 box this was measured on; this collector reaches 6 of them). The gap
 is documented in the README. If a user installs their own autorunsc, the ``autoruns``
-collector runs the fuller sweep and THIS collector steps aside (see ``gather``) so the
+collector runs the fuller sweep and THIS collector steps aside so the
 same autostart is never reported twice.
 
 Signing: the native path cannot cheaply Authenticode-verify, so every fact leaves the
@@ -34,7 +34,6 @@ from spyscan import powershell
 from spyscan.facts import Fact, make_key
 from spyscan.proc import other_desktop_user
 from spyscan.collectors.base import NO_MORE_ITEMS, Collector, ScanContext, exe_from_command, is_tempish
-from spyscan.collectors.autoruns import autorunsc_available
 
 name = "autostart_native"
 
@@ -233,11 +232,6 @@ _PARTS = {"run": "autostart entries in the registry", "winlogon": "Windows sign-
 
 def gather(problems: list[str] | None = None) -> dict:    # impure edge (integration-tested)
     problems = [] if problems is None else problems
-    # Step aside when a user-provided autorunsc is available: the `autoruns` collector
-    # then runs the fuller `-a *` sweep and would double-report these same
-    # autostarts. Native is the fallback for the (default) no-autorunsc build.
-    if autorunsc_available():
-        return {}
     out: dict = {}
     for key, fn in (("run", _gather_run), ("winlogon", _gather_winlogon),
                     ("startup", _gather_startup), ("wmi", _gather_wmi)):
@@ -370,7 +364,9 @@ class AutostartNativeCollector(Collector):
         if user:                                 # HKCU here is not theirs
             ctx.problems.append(f"the autostart entries and camera or microphone use of {user}, "
                                 "who is signed in: SpyScan runs as another account")
-        return gather(ctx.problems)
+        # The `autoruns` collector runs first. If it started a user's autorunsc, its fuller
+        # `-a *` sweep already holds these entries.
+        return {} if "autostart" in ctx.covered else gather(ctx.problems)
 
     def parse(self, raw) -> list[Fact]:
         return parse(raw)

@@ -28,15 +28,26 @@ def is_admin() -> bool:
         return True
 
 
-def _session_of(pid: int | None) -> int:
-    """The Windows sign-in session of a process (None: this one), or -1."""
-    k = ctypes.windll.kernel32
-    out = ctypes.c_ulong()
-    return out.value if k.ProcessIdToSessionId(k.GetCurrentProcessId() if pid is None else pid,
-                                               ctypes.byref(out)) else -1
-
-
 UNNAMED_USER = "a user whose name Windows did not give"
+
+
+def _session_user() -> str:
+    """DOMAIN\\name of who is signed in to the desktop session spyscan runs in, ''
+    if nobody is. Raises OSError when Windows does not say."""
+    wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    wts.WTSQuerySessionInformationW.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_ulong)]
+    wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+    this_session, said = 0xFFFFFFFF, []
+    for what in (7, 5):                          # WTSDomainName, WTSUserName
+        text, size = ctypes.c_void_p(), ctypes.c_ulong()
+        if not wts.WTSQuerySessionInformationW(None, this_session, what,
+                                               ctypes.byref(text), ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        said.append(ctypes.wstring_at(text.value))
+        wts.WTSFreeMemory(text)
+    return "\\".join(said) if said[1] else ""
 
 
 def other_desktop_user() -> str:
@@ -45,17 +56,14 @@ def other_desktop_user() -> str:
     "Run as administrator" with another account's password does that: HKCU and the
     user folders are then that account's, not those of the person at the screen."""
     try:
-        me, session = psutil.Process().username(), _session_of(None)
-        for p in psutil.process_iter(["pid", "name", "username"]):
-            user = p.info["username"] or UNNAMED_USER
-            if ((p.info["name"] or "").lower() == "explorer.exe"
-                    and user.lower() != me.lower() and _session_of(p.info["pid"]) == session):
-                return user
+        me, user = psutil.Process().username(), _session_user()
     except (psutil.Error, OSError):
         return UNNAMED_USER
     except AttributeError:                       # not Windows: tests only
-        pass
-    return ""
+        return ""
+    # by name alone: Windows can give the same PC's domain in two ways
+    same = user.rpartition("\\")[2].lower() == me.rpartition("\\")[2].lower()
+    return "" if same else user
 
 
 def system_tool(*parts: str) -> str:

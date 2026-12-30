@@ -78,11 +78,7 @@ def test_gather_resolves_fresh_not_the_import_time_constant(monkeypatch, tmp_pat
     """gather() must re-resolve, never trust the import-time AUTORUNSC constant.
 
     The packaged app is long-lived and scans in-process, so a user can install autorunsc
-    between launch and scan. `autorunsc_available()` re-resolves on every call and
-    `autostart_native` steps aside the instant it returns True -- so if gather() still
-    pointed at the stale import-time path it would raise while native had already bowed
-    out, and the scan would produce NO autostart facts from EITHER collector, with only a
-    print() as warning (invisible in the windowed console=False build).
+    between launch and scan.
     """
     installed = tmp_path / "late" / "autorunsc64.exe"
     installed.parent.mkdir(parents=True)
@@ -102,7 +98,6 @@ def test_gather_resolves_fresh_not_the_import_time_constant(monkeypatch, tmp_pat
     monkeypatch.setattr(autoruns.subprocess, "run", fake_run)
     autoruns.gather()                                # must NOT raise on the stale path
     assert seen["ran"] == b"MZ"                      # ran the freshly-resolved binary
-    assert autoruns.autorunsc_available() is True    # and agrees with the step-aside probe
 
 
 def test_missing_autoruns_does_not_kill_the_scan(monkeypatch, tmp_path):

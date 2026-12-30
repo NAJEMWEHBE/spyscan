@@ -142,32 +142,21 @@ def _locked(path: Path):
         k.CloseHandle(h)
 
 
-def autorunsc_available() -> bool:
-    """True when a user-provided autorunsc that is Microsoft's own is found, so autoruns
-    will run the fuller Sysinternals sweep. `autostart_native` reads this to step aside and avoid
-    double-reporting the same autostarts."""
-    try:
-        exe = Path(_resolve_autorunsc())
-        return exe.exists() and exe.stat().st_size <= _SIZE_LIMIT and microsofts_own(exe)
-    except OSError:
-        return False
+class NotInstalled(FileNotFoundError):
+    """No autorunsc on this PC: the normal case, nothing is missed."""
 
 
-def gather() -> bytes:                       # impure edge (integration-tested)
-    # Resolve FRESH on every scan -- never from the import-time AUTORUNSC constant.
-    # The packaged app is a long-lived process that scans in-process, so a user can install
-    # autorunsc between launch and scan. `autorunsc_available()` already re-resolves, and
-    # `autostart_native` steps aside the moment it returns True; if THIS function still
-    # pointed at the stale import-time path it would raise while native had already bowed
-    # out, and the scan would silently produce NO autostart facts at all (the warning is a
-    # print, invisible in the windowed console=False build). Resolving here keeps the two
-    # in agreement whichever of the documented install locations the user chose.
+def gather(started=lambda: None) -> bytes:   # impure edge (integration-tested)
+    """Run the user's autorunsc. Calls ``started`` once it is accepted, just before it
+    runs: until then the built-in autostart check must not step aside."""
+    # Resolve FRESH on every scan -- never from the import-time AUTORUNSC constant: the
+    # packaged app scans in-process, so a user can install autorunsc between two scans.
     exe = _resolve_autorunsc()
     # Degrade gracefully when the binary is absent (the shipped default -- nothing is
     # bundled): raise so collect_all logs a warning and the scan continues with the other
     # collectors instead of crashing.
     if not Path(exe).exists():
-        raise FileNotFoundError(f"autorunsc not found at {exe}")
+        raise NotInstalled(f"autorunsc not found at {exe}")
     # Checked and run as a locked copy in a folder only this account can write to: the
     # original could be swapped after the check, or load a DLL planted beside it.
     with open(exe, "rb") as f:
@@ -182,6 +171,7 @@ def gather() -> bytes:                       # impure edge (integration-tested)
         with _locked(copy):
             if not microsofts_own(copy):
                 raise refused
+            started()
             out = subprocess.run(
                 [str(copy), "-accepteula", "-a", "*", "-c", "-h", "-s", "-nobanner"],
                 capture_output=True, timeout=180, creationflags=NO_WINDOW, cwd=folder)
@@ -292,14 +282,7 @@ class AutorunsCollector(Collector):
     name = "autoruns"
 
     def gather(self, ctx: ScanContext) -> bytes:
-        try:
-            raw = gather()
-        except FileNotFoundError:
-            raise                                # none installed: nothing is missed
-        except OSError as e:
-            if not autorunsc_available():        # else service.collect_all names it
-                ctx.problems.append(f"the fuller autostart list: {e}")
-            raise
+        raw = gather(started=lambda: ctx.covered.add("autostart"))
         if "Entry Location" not in _decode(raw):
             # autostart_native stepped aside for it, so nothing else covers these
             ctx.problems.append("autostart entries: autorunsc gave no list")

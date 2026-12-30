@@ -169,7 +169,7 @@ def collect_all(ctx: ScanContext, log=print) -> list:
         except Exception as e:  # one collector failing must not kill the scan
             log(f"  [warn] collector {c.name} failed: {e}")
             # autorunsc is an optional extra; without it the native collector runs
-            if c.name != "autoruns" or _autoruns.autorunsc_available():
+            if not isinstance(e, _autoruns.NotInstalled):
                 ctx.problems.append(f"{_PART.get(c.name, c.name)}: {e}")
     return facts
 

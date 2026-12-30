@@ -60,13 +60,19 @@ def is_microsoft_signer(signer: str) -> bool:
 def host_name(path: str) -> str:
     """'C:/Windows/System32/cmd.exe' -> 'cmd'; '%ComSpec%' and 'Cmd.Exe.MUI' too."""
     base = ntpath.basename(expand_percent(str(path or "").strip().strip('"'))).lower()
-    return base.removesuffix(".mui").removesuffix(".exe")
+    return base.removesuffix(".mui").removesuffix(".exe").removesuffix(".dll")
+
+
+# A script host by its path without .exe: C:\Windows\System32\cmd /c C:\x\a.exe
+_HOST_FIRST = re.compile(r'(?:(?:(?!\.exe| [-/])[^"])*[\\/])?(' + "|".join(sorted(_SCRIPT_HOSTS))
+                         + r")(?=[ \t/]|$)", re.IGNORECASE)
 
 
 def _args(cmd: str) -> str:
     """Whatever a command line passes after its program ('' if nothing)."""
     c = str(cmd or "").strip()
-    end = len(exe_from_command(c)) + c.startswith('"')
+    host = _HOST_FIRST.match(c)
+    end = host.end() if host else len(exe_from_command(c)) + c.startswith('"')
     return c[end:].strip('" \t,;')
 
 
@@ -85,7 +91,8 @@ def _program(attrs: dict) -> str:
 def _names(attrs: dict) -> set[str]:
     """A fact's program by its file name and by the name in its own signed version
     info, which a renamed copy keeps."""
-    return {host_name(_program(attrs)), *(attrs.get("file_names") or ())}
+    hosts = [m.group(1).lower() for l in _launches(attrs) if (m := _HOST_FIRST.match(l))]
+    return {host_name(_program(attrs)), *(attrs.get("file_names") or ()), *hosts}
 
 
 def is_script_host(attrs: dict) -> bool:
@@ -105,6 +112,10 @@ def _runs_foreign_payload(attrs: dict) -> bool:
     if is_script_host(attrs) and any(_args(l) for l in launches):
         return True
     if not is_tempish(image) and any(is_tempish(l) for l in launches):
+        return True
+    # "forfiles /c C:\\x\\a.exe": named without .exe, and handed a program to start
+    if any(".exe" in _args(l).lower() for l in launches
+           if not exe_from_command(l).lower().endswith(".exe")):
         return True
     return False
 

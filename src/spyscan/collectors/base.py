@@ -69,9 +69,9 @@ def has_csv_column(raw: bytes, column: str) -> bool:
 
 
 # ".exe" that ends a program's name, not one inside a folder name (a.exe.d\\b.exe):
-# the end, what Windows splits at, or a switch glued on (cmd.exe/c). A comma or an odd
-# Unicode space is an ordinary letter in a folder name.
-_EXE_END = re.compile(r'\.exe(?=$|[ \t"]|[,;](?:[ \t]|$)|/\w+(?:[ \t:]|$))', re.IGNORECASE)
+# the end (a list may leave a comma there), what Windows splits at, or a switch glued on
+# (cmd.exe/c). A comma or an odd Unicode space is an ordinary letter in a folder name.
+_EXE_END = re.compile(r'\.exe(?=$|[ \t"]|[,;]+$|/\w+(?:[ \t:]|$))', re.IGNORECASE)
 
 
 def expand_percent(path: str) -> str:
@@ -96,6 +96,9 @@ def exe_from_command(cmd: str) -> str:
     if c[0] == '"':
         end = c.find('"', 1)
         return c[1:end] if end > 0 else c[1:]
+    first = re.split(r"[ \t]", c, maxsplit=1)[0]
+    if not re.search(r"[\\/]|\.exe", first, re.IGNORECASE):
+        return first                 # "cmd /c C:\\x\\a.exe": the .exe is not the program
     m = _EXE_END.search(c)
     if m:
         return c[:m.end()]
@@ -117,6 +120,7 @@ class ScanContext:
     root: Path
     now: float
     problems: list[str] = field(default_factory=list)
+    covered: set[str] = field(default_factory=set)      # what a fuller tool took over
 
 
 class Collector(ABC):

@@ -21,23 +21,26 @@ def test_a_command_that_never_ran_is_not_finished(script, finished):
     assert powershell.query(script)[1] is finished
 
 
-def _desktop(monkeypatch, me, explorers):
-    """explorers: (session, user) for each running explorer.exe; ours is session 1."""
-    monkeypatch.setattr(proc, "_session_of", lambda pid: 1 if pid is None else pid)
-    monkeypatch.setattr(proc.psutil, "Process", lambda: SimpleNamespace(username=lambda: me))
-    monkeypatch.setattr(proc.psutil, "process_iter", lambda attrs: [
-        SimpleNamespace(info={"name": "explorer.exe", "pid": s, "username": u}) for s, u in explorers])
-
-
-@pytest.mark.parametrize("explorers,other", [
-    ([(1, "PC\\Sara")], "PC\\Sara"),        # started with another account's password
-    ([(1, "pc\\ADMIN")], ""),
-    ([(2, "PC\\Sara")], ""),                # signed in elsewhere, not at this desktop
-    ([(1, None)], proc.UNNAMED_USER),         # someone, but Windows does not say who
-    ([], "")])
-def test_whose_desktop_this_is(monkeypatch, explorers, other):
-    _desktop(monkeypatch, "PC\\Admin", explorers)
+@pytest.mark.parametrize("signed_in,other", [
+    ("PC\\Sara", "PC\\Sara"),                  # started with another account's password
+    ("pc\\ADMIN", ""),
+    ("WORKGROUP\\admin", ""),                 # Windows names a home PC's domain in two ways
+    ("", ""),                                 # nobody at this desktop: a service, a test runner
+    (OSError(5, "Access is denied"), proc.UNNAMED_USER)])
+def test_whose_desktop_this_is(monkeypatch, signed_in, other):
+    def ask():
+        if isinstance(signed_in, OSError):
+            raise signed_in
+        return signed_in
+    monkeypatch.setattr(proc, "_session_user", ask)
+    monkeypatch.setattr(proc.psutil, "Process", lambda: SimpleNamespace(username=lambda: "PC\\Admin"))
     assert proc.other_desktop_user() == other
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_windows_says_who_is_signed_in():
+    assert proc._session_user().rpartition("\\")[2].lower() in (
+        "", proc.psutil.Process().username().rpartition("\\")[2].lower())
 
 
 @pytest.mark.parametrize("other", ["PC\\Sara", ""])

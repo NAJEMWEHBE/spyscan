@@ -6,12 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from spyscan import powershell
-from spyscan.allowlist import Allowlist
+from spyscan import powershell, service
+from spyscan.allowlist import Allowlist, host_name
 from spyscan.collectors import autoruns, services_tasks
 from spyscan.collectors import autostart_native as native
-from spyscan.collectors.base import ScanContext
+from spyscan.collectors.base import ScanContext, exe_from_command
 from spyscan.enrich import signature
+from spyscan.facts import Fact
 from spyscan.pipeline import build_findings
 from spyscan.proc import is_admin
 from spyscan.rules.ioc import IOCMatcher
@@ -94,6 +95,51 @@ def test_a_renamed_program_still_tells_its_name(tmp_path):
         for path in (system / real, tmp_path / "updater.exe"):
             said = signature.authenticode(str(path))
             assert said["trusted_ms"] and name in said["file_names"], path
+    # a language file beside a renamed copy may claim anything: it is not signed
+    (tmp_path / "en-US").mkdir()
+    shutil.copyfile(system / "en-US" / "where.exe.mui", tmp_path / "en-US" / "updater.exe.mui")
+    assert "powershell" in signature.authenticode(str(tmp_path / "updater.exe"))["file_names"]
+
+
+@pytest.mark.parametrize("name", ["pwsh.dll", "PowerShell.EXE.MUI", "pwsh", r"C:\x\pwsh.exe"])
+def test_every_way_powershell_names_itself(name):
+    assert host_name(name) in ("pwsh", "powershell")
+
+
+@pytest.mark.parametrize("command", [
+    r"powershell -w hidden -c C:\ProgramData\x.exe", r"cmd /c C:\ProgramData\x.exe",
+    r"cmd /c C:\ProgramData\x.exe -q", r"%ComSpec% /c C:\ProgramData\x.exe",
+    r"%SystemRoot%\System32\cmd /c C:\ProgramData\x.exe",
+    r"C:\Program Files\PowerShell\7\pwsh -w hidden -c C:\ProgramData\x.exe"])
+def test_what_a_bare_host_name_runs_is_not_taken_for_the_program(monkeypatch, command):
+    monkeypatch.setenv("ComSpec", r"C:\Windows\System32\cmd.exe")
+    for first_look in (True, False):
+        assert _judge(command, task=True, first_look=first_look).bucket == "REVIEW"
+    process = Fact("processes", "k", "process", "x", {"exe": r"C:\Windows\System32\cmd.exe"}, None,
+                   {"cmdlines": [command], "parents": ["a"]})
+    monkeypatch.setitem(MS, "file_names", ["cmd"])
+    found, = build_findings([], [process], IOCMatcher([], []), signer=lambda p: MS,
+                            allowlist=Allowlist(), log=lambda *a: None)
+    assert not found.fact.attrs.get("allowlisted")
+
+
+def test_a_renamed_host_loses_the_pass_autorunsc_gave_it(monkeypatch):
+    monkeypatch.setitem(MS, "file_names", ["powershell"])
+    entry = Fact("autoruns", "k", "autostart", "x", {
+        "entry": "x", "image_path": r"C:\Tools\updater.exe", "verified": True,
+        "signer": "Microsoft Windows", "launch_string": r"C:\Tools\updater.exe -w hidden -f x.ps1"})
+    found, = build_findings([], [entry], IOCMatcher([], []), signer=lambda p: MS,
+                            allowlist=Allowlist(), log=lambda *a: None, first_look=True)
+    assert found.bucket == "REVIEW" and not found.fact.attrs.get("allowlisted")
+
+
+@pytest.mark.parametrize("task", [True, False], ids=["task", "service"])
+def test_a_signed_file_beside_a_spaced_folder_does_not_vouch(tmp_path, task):
+    (tmp_path / "a.exe").write_bytes(b"signed")
+    (tmp_path / "a.exe d").mkdir()
+    (tmp_path / "a.exe d" / "b.exe").write_bytes(b"implant")
+    found = _judge(str(tmp_path / "a.exe d" / "b.exe") + " -q", task=task, first_look=True)
+    assert not found.fact.attrs.get("allowlisted") and found.fact.attrs["signature_no_file"]
 
 
 @pytest.mark.parametrize("command", [
@@ -106,11 +152,45 @@ def test_windows_own_programs_stay_known_good(command):
 
 
 @pytest.mark.parametrize("args", [
-    "/c powershell -w h -c iex(x)", "/c start /min pwsh.exe -nop -enc SQBFAFgA",
+    "/c powershell -w h -c iex(x)", "/c @powershell -w hidden -f x.ps1",
+    "/cpowershell -w hidden -f x.ps1", "/c (pwsh -w hidden -f x.ps1)", "/c start /min pwsh.exe -nop -enc SQBFAFgA",
     r"/c C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -e SQBFAFgA"])
 def test_a_hidden_script_started_through_cmd_is_shown(args):
     found = _judge(rf"C:\Windows\System32\cmd.exe {args}", task=True, first_look=True)
     assert found.bucket == "REVIEW"
+
+
+@pytest.mark.parametrize("args", [
+    '"-w" hidden -f x.ps1', '-w " hidden" -f x.ps1', '"-enc" SQBFAFgA',
+    '-ExecutionPolicy "Bypass " -w hidden -f x.ps1'])
+def test_quotes_do_not_hide_a_switch(args):
+    run = native._parse_run([("HKCU", "native", "Run", "v", f"{PS} {args}")])
+    found, = build_findings([], run, IOCMatcher([], []), signer=lambda p: MS,
+                            allowlist=Allowlist(), log=lambda *a: None, first_look=True)
+    assert found.bucket == "REVIEW"
+
+
+@pytest.mark.parametrize("flag", ["-e", "-ec", "-en", "-enc", "-encodedcommand"])
+def test_an_encoded_script_is_shown_whatever_host_passes_it_on(flag):
+    found = _judge(rf"C:\Windows\System32\cmd.exe /c %P% {flag} SQBFAFgA", task=True, first_look=True)
+    assert found.bucket == "REVIEW"
+
+
+@pytest.mark.parametrize("command", [
+    r"forfiles /p C:\Windows /c C:\ProgramData\x.exe", r"msiexec /i C:\ProgramData\x.exe"])
+def test_a_program_named_without_exe_does_not_vouch_for_the_one_it_starts(command):
+    for task in (True, False):
+        found = _judge(command, task=task, first_look=False)
+        assert found.bucket == "REVIEW" and not found.fact.attrs.get("allowlisted")
+
+
+def test_a_tab_ends_the_program_name():
+    assert exe_from_command("cmd\t/c C:\\x\\a.exe") == "cmd"
+
+
+def test_a_host_named_by_a_variable(monkeypatch):
+    monkeypatch.setenv("ComSpec", r"C:\Windows\System32\cmd.exe")
+    assert host_name("%ComSpec%") == "cmd"
 
 
 @pytest.mark.parametrize("command", [
@@ -139,16 +219,21 @@ def tool(tmp_path, monkeypatch):
 def test_a_planted_autorunsc_is_not_started(tool, tmp_path, monkeypatch, said):
     monkeypatch.setattr(signature, "authenticode", lambda p: said)
     monkeypatch.setattr(autoruns.subprocess, "run", lambda *a, **k: pytest.fail("it ran"))
-    assert not autoruns.autorunsc_available()
-    ctx = ScanContext(root=tmp_path, now=0.0)
-    with pytest.raises(PermissionError):
-        autoruns.AutorunsCollector().gather(ctx)
-    assert len(ctx.problems) == 1 and str(tool) in ctx.problems[0]
     # and it does not switch off the built-in autostart check
-    monkeypatch.setattr(native, "_gather_run", lambda *a: ["checked"])
-    for part in ("_gather_winlogon", "_gather_startup", "_gather_wmi"):
-        monkeypatch.setattr(native, part, lambda *a: [])
-    assert native.gather()["run"] == ["checked"]
+    monkeypatch.setattr(native, "gather", lambda problems: {"run": [
+        ("HKCU", "native", "Run", "x", r"C:\x\a.exe")]})
+    assert _collect(monkeypatch, tmp_path) == (["x"], [str(tool)])
+
+
+def _collect(monkeypatch, root):
+    """The two autostart collectors in a scan: entries found, files named as not started."""
+    monkeypatch.setattr(native, "other_desktop_user", lambda: "")
+    monkeypatch.setattr(service, "COLLECTORS",
+                        [autoruns.AutorunsCollector(), native.AutostartNativeCollector()])
+    ctx = ScanContext(root=root, now=0.0)
+    facts = service.collect_all(ctx, log=lambda *a: None)
+    return ([f.attrs["entry"] for f in facts],
+            [p.split(": ", 1)[1].split(" is not proven")[0] for p in ctx.problems])
 
 
 @windows
@@ -162,6 +247,7 @@ def test_the_file_that_was_checked_is_the_file_that_runs(tool, monkeypatch):
     def run(argv, **kw):
         exe = Path(argv[0])
         assert exe == seen[-1] and exe.parent != tool.parent
+        assert Path(kw["cwd"]) == exe.parent               # nor a DLL from the folder of the scan
         for change in (lambda: exe.write_bytes(b"swapped"), exe.unlink,
                        lambda: exe.rename(exe.with_name("b.exe")),
                        lambda: exe.parent.rename(exe.parent.with_name("moved"))):
@@ -178,9 +264,11 @@ def test_the_file_that_was_checked_is_the_file_that_runs(tool, monkeypatch):
 def test_the_real_autorunsc_is_accepted(tool, monkeypatch):
     monkeypatch.setattr(signature, "authenticode", lambda p: {
         "trusted_ms": True, "file_names": ["sysinternals autoruns", "autoruns"]})
-    assert autoruns.autorunsc_available()
+    monkeypatch.setattr(autoruns.subprocess, "run", lambda *a, **k: type("R", (), {
+        "stdout": b"Entry Location,Entry,Image Path\r\nRun,real,C:/a.exe\r\n"}))
+    monkeypatch.setattr(native, "gather", lambda problems: pytest.fail("reported twice"))
+    assert _collect(monkeypatch, tool.parent) == (["real"], [])
     monkeypatch.setattr(autoruns, "_SIZE_LIMIT", 3)            # smaller than the file
-    assert not autoruns.autorunsc_available()
     with pytest.raises(PermissionError):
         autoruns.gather()
 
@@ -189,7 +277,6 @@ def test_the_real_autorunsc_is_accepted(tool, monkeypatch):
 def test_another_microsoft_program_under_its_name_is_refused(tool):
     shutil.copyfile(Path(os.environ["SystemRoot"], "System32", "cmd.exe"), tool)
     assert signature.authenticode(str(tool))["trusted_ms"]
-    assert not autoruns.autorunsc_available()
     with pytest.raises(PermissionError):
         autoruns.gather()
 
@@ -232,7 +319,6 @@ def test_an_autorunsc_that_cannot_be_read_is_named(tool, tmp_path, monkeypatch):
         raise OSError(22, "Invalid argument")
     monkeypatch.setattr(autoruns, "microsofts_own", lambda p: False)
     monkeypatch.setattr(autoruns, "open", denied, raising=False)
-    ctx = ScanContext(root=tmp_path, now=0.0)
-    with pytest.raises(OSError):
-        autoruns.AutorunsCollector().gather(ctx)
-    assert len(ctx.problems) == 1 and "Invalid argument" in ctx.problems[0]
+    monkeypatch.setattr(native, "gather", lambda problems: {})
+    _, named = _collect(monkeypatch, tmp_path)
+    assert len(named) == 1 and "Invalid argument" in named[0]

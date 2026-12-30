@@ -1,4 +1,5 @@
 from __future__ import annotations
+import contextlib
 import ntpath
 import os
 
@@ -67,6 +68,26 @@ def resolve_image(path: str) -> str:
     return ""
 
 
+def own_names(path: str) -> list[str]:
+    """What a Microsoft-signed file calls itself, so that a renamed copy still tells.
+
+    Read from the file, where it is part of what is signed. Windows' own version calls
+    prefer a language file beside the program, which anyone can put there."""
+    import pefile
+    names = []
+    try:
+        with contextlib.closing(pefile.PE(path, fast_load=True)) as pe:
+            pe.parse_data_directories(
+                [pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+            for part in (p for info in getattr(pe, "FileInfo", []) for p in info):
+                for table in getattr(part, "StringTable", []):
+                    names += [table.entries.get(k, b"").decode("utf-8", "replace").strip("\0 ")
+                              for k in (b"InternalName", b"OriginalFilename")]
+    except (OSError, ValueError, pefile.PEFormatError):
+        return []
+    return sorted({n for name in names if (n := host_name(name))})
+
+
 def authenticode(path: str) -> dict:         # impure edge
     # The path goes to PowerShell as DATA (spyscan.powershell), never as script
     # text: NTFS names may hold ' ; and the typographic quotes PowerShell also
@@ -78,14 +99,10 @@ def authenticode(path: str) -> dict:         # impure edge
         # score the same as no probe on the signature axis).
         return dict(_UNKNOWN)
     ps = ("$s=Get-AuthenticodeSignature -LiteralPath $data;"
-          "\"$($s.Status)|$($s.SignerCertificate.Subject)\";"
-          "$v=(Get-Item -LiteralPath $data -Force).VersionInfo;"
-          "\"$($v.InternalName)|$($v.OriginalFilename)\"")
+          "\"$($s.Status)|$($s.SignerCertificate.Subject)\"")
     out = powershell.run(ps, target, timeout=20)
     # A timeout / PowerShell error comes back as b"" -> parse_status('') -> unknown.
-    said, _, names = out.decode("utf-8-sig", errors="replace").strip().partition("\n")
-    verdict = parse_status(said)
-    # what the file calls itself: part of what is signed, so a renamed copy still tells
-    verdict["file_names"] = [n for part in names.split("|") if (n := host_name(part))]
+    verdict = parse_status(out.decode("utf-8-sig", errors="replace").strip())
+    verdict["file_names"] = own_names(target) if verdict["trusted_ms"] else []
     # still unknown to the scoring, but the user is told (service._summary)
     return {**verdict, "status": UNANSWERED} if verdict["status"] == "unknown" else verdict

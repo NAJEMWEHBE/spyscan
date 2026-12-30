@@ -1,9 +1,10 @@
 # src/spyscan/pipeline.py
 from __future__ import annotations
+import os
 import re
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
-from spyscan.collectors.base import exe_from_command
+from spyscan.collectors.base import exe_from_command, expand_percent
 from spyscan.finding import Finding
 from spyscan.diff import diff_facts
 from spyscan.score import score_fact, no_resolvable_parent
@@ -96,6 +97,18 @@ def _exe_path_for(f: Fact) -> str:
     return image_path_of(f.attrs)
 
 
+def _names_two_files(f: Fact, path: str) -> bool:
+    """Whether a task's or service's command line can also mean a longer path that is
+    there: C:\\x\\a.exe d\\b.exe is a.exe told "d\\b.exe", or b.exe in the folder "a.exe d".
+    A signed a.exe must not vouch for the other."""
+    command = str(f.attrs.get("task_to_run") or f.attrs.get("path") or "").strip()
+    if f.kind not in ("scheduled_task", "service") or command.startswith('"'):
+        return False
+    ends = [m.end() for m in re.finditer(r"\.exe", command, re.IGNORECASE)]
+    longer = [expand_percent(command[:n]) for n in ends if n > len(_exe_path_for(f))]
+    return any(os.path.isfile(p) for p in longer)
+
+
 def _is_enrich_candidate(finding: "Finding") -> bool:
     """Cheap-signal heuristic: is this fact worth the slow per-file signer call?
 
@@ -128,7 +141,7 @@ _PAYLOAD_PLACES = ("\\users\\", "\\programdata\\", "\\appdata\\", "\\temp\\",
                    "http://", "https://", "vbscript:", "javascript:")
 _ENCODED_FLAGS = frozenset({"-e", "-ec", "-en", "-enc", "-encodedcommand"})
 # PowerShell started by another host: cmd /c ... powershell.exe <its switches>
-_POWERSHELL = re.compile(r"(?:^|[\s\"'\\/&|(])(?:powershell|pwsh)(?:\.exe)?[\"']?\s+")
+_POWERSHELL = re.compile(r"(?:^|\W|/[ckr])(?:powershell|pwsh)(?:\.exe)?[\"']?\s+")
 
 
 def _hides_its_script(switches: str) -> bool:
@@ -161,13 +174,15 @@ def _script_payload(a: dict) -> bool:
     ProgramData one is)."""
     for args in script_host_args(a):
         low = args.lower()
+        plain = low.replace('"', "")      # to a program, "-enc" and -enc are the same
         if low.startswith("\\\\") or " \\\\" in low or any(p in low for p in _PAYLOAD_PLACES):
             return True
-        if any(t in _ENCODED_FLAGS for t in low.split()):
+        if any(t in _ENCODED_FLAGS for t in plain.split()):
             return True
-        starts = [m.end() for m in _POWERSHELL.finditer(low)] + [0] * runs_powershell(a)
-        if any(_hides_its_script(low[n:]) for n in starts):
-            return True
+        for text in (low, plain):
+            starts = [m.end() for m in _POWERSHELL.finditer(text)] + [0] * runs_powershell(a)
+            if any(_hides_its_script(text[n:]) for n in starts):
+                return True
     return False
 
 
@@ -189,6 +204,9 @@ def _apply_allowlist(a: dict, entity_key: str, allowlist: Allowlist,
     attrs.setdefault("entity_key", entity_key)
     if observed and observed.get("cmdlines"):
         attrs.setdefault("cmdlines", list(observed["cmdlines"]))
+    # decided again after the signature check, which may take back an earlier yes
+    a.pop("allowlisted", None)
+    a.pop("allowlist_reason", None)
     ok, reason = allowlist.matches(attrs)
     if ok:
         a["allowlisted"] = True
@@ -312,7 +330,10 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         path = _signature.resolve_image(path) or path
         a = fd.fact.attrs
         try:
-            sig = signer(path)
+            unclear = _names_two_files(fd.fact, path)
+            if unclear:
+                a["signature_no_file"] = True
+            sig = {} if unclear else signer(path)
             if sig.get("status") == _signature.UNANSWERED:
                 a["signature_unanswered"] = True
             # A determinate probe (signed is True/False) replaces the cheap autoruns
