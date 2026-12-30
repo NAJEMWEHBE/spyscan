@@ -25,6 +25,7 @@ def test_a_command_that_never_ran_is_not_finished(script, finished):
     ("PC\\Sara", "PC\\Sara"),                  # started with another account's password
     ("pc\\ADMIN", ""),
     ("WORKGROUP\\admin", ""),                 # Windows names a home PC's domain in two ways
+    ("OFFICE\\admin", "OFFICE\\admin"),       # the same name, but another account
     ("", ""),                                 # nobody at this desktop: a service, a test runner
     (OSError(5, "Access is denied"), proc.UNNAMED_USER)])
 def test_whose_desktop_this_is(monkeypatch, signed_in, other):
@@ -33,8 +34,18 @@ def test_whose_desktop_this_is(monkeypatch, signed_in, other):
             raise signed_in
         return signed_in
     monkeypatch.setattr(proc, "_session_user", ask)
+    monkeypatch.setattr(proc, "_account_id", {"PC\\Admin": b"1", "WORKGROUP\\admin": b"1",
+                                              "OFFICE\\admin": b"2"}.get)
     monkeypatch.setattr(proc.psutil, "Process", lambda: SimpleNamespace(username=lambda: "PC\\Admin"))
     assert proc.other_desktop_user() == other
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_windows_knows_an_account_by_its_id():
+    me = proc.psutil.Process().username()
+    assert proc._account_id(me) == proc._account_id(me.upper()) != b""
+    assert proc._account_id("NT AUTHORITY\\SYSTEM") not in (b"", proc._account_id(me))
+    assert proc._account_id("NOWHERE\\nobody-by-this-name") == b""
 
 
 @pytest.mark.skipif(os.name != "nt", reason="asks Windows")

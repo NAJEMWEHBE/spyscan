@@ -50,8 +50,9 @@ def fake_windows(tmp_path, monkeypatch):
     return root, calls
 
 
-def test_bare_name_is_resolved_against_system32(fake_windows):
+def test_bare_name_is_resolved_against_system32(fake_windows, monkeypatch):
     root, calls = fake_windows
+    monkeypatch.setattr(sig, "own_names", lambda p: [])      # the file here is no real program
     r = sig.authenticode("rundll32.exe")
     assert calls == [str(root / "System32" / "rundll32.exe")]
     assert r["signed"] is True

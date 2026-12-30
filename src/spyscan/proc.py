@@ -50,6 +50,16 @@ def _session_user() -> str:
     return "\\".join(said) if said[1] else ""
 
 
+def _account_id(name: str) -> bytes:
+    """Windows' own id (SID) of the account DOMAIN\\name, b'' if it does not say."""
+    size, domain_size, kind = ctypes.c_ulong(68), ctypes.c_ulong(256), ctypes.c_ulong()
+    sid, domain = ctypes.create_string_buffer(68), ctypes.create_unicode_buffer(256)
+    found = ctypes.windll.advapi32.LookupAccountNameW(
+        None, ctypes.c_wchar_p(name), sid, ctypes.byref(size), domain,
+        ctypes.byref(domain_size), ctypes.byref(kind))
+    return sid.raw[:8 + 4 * sid.raw[1]] if found else b""
+
+
 def other_desktop_user() -> str:
     """Who is signed in at this desktop, if spyscan runs as someone else ('' if not).
 
@@ -61,8 +71,13 @@ def other_desktop_user() -> str:
         return UNNAMED_USER
     except AttributeError:                       # not Windows: tests only
         return ""
-    # by name alone: Windows can give the same PC's domain in two ways
-    same = user.rpartition("\\")[2].lower() == me.rpartition("\\")[2].lower()
+    if not user or user.lower() == me.lower():
+        return ""
+    # Windows can give the same PC's domain in two ways, so ask who they are; by name
+    # alone if it does not know (a work account, away from its network)
+    mine, theirs = _account_id(me), _account_id(user)
+    same = mine == theirs if mine and theirs else (
+        user.rpartition("\\")[2].lower() == me.rpartition("\\")[2].lower())
     return "" if same else user
 
 

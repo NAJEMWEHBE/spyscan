@@ -4,6 +4,7 @@ import re
 import shutil
 from pathlib import Path
 
+import pefile
 import pytest
 
 from spyscan import powershell, service
@@ -46,18 +47,18 @@ def test_a_folder_literally_named_like_a_variable(monkeypatch, tmp_path):
     # a signed file where the filled-in name points: nobody can say which one runs
     (tmp_path / "real").mkdir()
     (tmp_path / "real" / "a.exe").write_bytes(b"signed")
-    assert signature.resolve_image(str(literal)) == ""
+    assert signature.files_named(str(literal)) == [str(literal), str(tmp_path / "real" / "a.exe")]
 
 
 # 2. Microsoft's PowerShell does not vouch for the script it is handed
-def _judge(command, *, task, first_look):
+def _judge(command, *, task, first_look, signer=lambda p: MS):
     if task:
         facts = services_tasks._parse_tasks(
             f'TaskName,Task To Run\r\n\\T,"{command}"\r\n'.encode())
     else:
         facts = services_tasks._parse_services(
             f'Name,DisplayName,PathName\r\nS,S,"{command}"\r\n'.encode())
-    found, = build_findings([], facts, IOCMatcher([], []), signer=lambda p: MS,
+    found, = build_findings([], facts, IOCMatcher([], []), signer=signer,
                             allowlist=Allowlist(), log=lambda *a: None, first_look=first_look)
     return found
 
@@ -123,6 +124,68 @@ def test_what_a_bare_host_name_runs_is_not_taken_for_the_program(monkeypatch, co
     assert not found.fact.attrs.get("allowlisted")
 
 
+@pytest.mark.parametrize("command", [
+    "mshta http://host.test/cmd", r"powershell C:\ProgramData\cmd", r"rundll32 \\srv\share\cmd",
+    r"wscript C:\ProgramData\a\powershell /b", r"C:\Windows\System32\mshta http://host.test/a/cmd"])
+def test_a_payload_named_after_a_script_host_does_not_hide_itself(command):
+    run = native._parse_run([("HKCU", "native", "Run", "v", command)])
+    for first_look in (True, False):
+        found, = build_findings([], run, IOCMatcher([], []), signer=lambda p: MS,
+                                allowlist=Allowlist(), log=lambda *a: None, first_look=first_look)
+        assert found.bucket == "REVIEW", command
+        assert _judge(command, task=True, first_look=first_look).bucket == "REVIEW"
+
+
+@pytest.mark.parametrize("exe,names,command", [
+    (r"C:\Tools\updater.exe", ["powershell"], r"C:\Tools\updater -w hidden -c C:\ProgramData\x.exe"),
+    (r"C:\Tools\updater.exe", ["powershell"], r"%TOOLS%\updater C:\ProgramData\cmd"),
+    (r"C:\Windows\System32\forfiles.exe", ["forfiles"],
+     r"C:\Windows\System32\forfiles /p C:\Windows /c C:\ProgramData\x.exe")])
+def test_a_full_path_without_exe_does_not_hide_what_follows(monkeypatch, exe, names, command):
+    monkeypatch.setitem(MS, "file_names", names)
+    facts = [Fact("processes", "p", "process", "x", {"exe": exe}, None, {"cmdlines": [command], "parents": ["a"]}),
+             Fact("autoruns", "k", "autostart", "x", {"entry": "x", "image_path": exe, "verified": True,
+                  "signer": "Microsoft Windows", "launch_string": command})]
+    for found in build_findings([], facts, IOCMatcher([], []), signer=lambda p: MS,
+                                allowlist=Allowlist(), log=lambda *a: None):
+        assert not found.fact.attrs.get("allowlisted"), found.fact.kind
+
+
+def test_a_longer_path_of_any_type_counts(tmp_path):
+    (tmp_path / "a.exe").write_bytes(b"signed")
+    (tmp_path / "a.exe d").mkdir()
+    (tmp_path / "a.exe d" / "b.bat").write_bytes(b"x")
+    found = _judge(str(tmp_path / "a.exe d" / "b.bat") + " -q", task=True, first_look=True,
+                   signer=lambda p: MS if p.endswith(".exe") else {"signed": None, "status": "unknown"})
+    assert not found.fact.attrs.get("allowlisted")
+
+
+@pytest.mark.parametrize("sep", [",", ";", ", ", "; "])
+def test_both_readings_of_a_comma_count(tmp_path, sep):
+    longer = tmp_path / f"a.exe{sep}d" / "b.exe"
+    longer.parent.mkdir()
+    longer.write_bytes(b"x")
+    (tmp_path / "a.exe").write_bytes(b"x")
+    run = native._parse_run([("HKCU", "native", "Run", "v", str(longer))])
+    for good in (tmp_path / "a.exe", longer):
+        found, = build_findings([], run, IOCMatcher([], []), signer=_only_signed(good),
+                                allowlist=Allowlist(), log=lambda *a: None, first_look=True)
+        assert found.bucket == "REVIEW" and found.fact.attrs["signed"] is False
+
+
+@windows
+def test_a_program_whose_names_cannot_be_read_is_not_called_good(monkeypatch):
+    def broken(*a, **k):
+        raise pefile.PEFormatError("odd")
+    cmd = str(Path(os.environ["SystemRoot"], "System32", "cmd.exe"))
+    monkeypatch.setattr(pefile, "PE", broken)
+    assert signature.authenticode(cmd)["status"] == signature.UNANSWERED
+    assert not signature.authenticode(cmd)["trusted_ms"]
+    script = Path(os.environ["SystemRoot"], "System32", "gathernetworkinfo.vbs")
+    if script.exists():                       # signed, but no program: it has no such names
+        assert signature.own_names(str(script)) == []
+
+
 def test_a_renamed_host_loses_the_pass_autorunsc_gave_it(monkeypatch):
     monkeypatch.setitem(MS, "file_names", ["powershell"])
     entry = Fact("autoruns", "k", "autostart", "x", {
@@ -138,8 +201,55 @@ def test_a_signed_file_beside_a_spaced_folder_does_not_vouch(tmp_path, task):
     (tmp_path / "a.exe").write_bytes(b"signed")
     (tmp_path / "a.exe d").mkdir()
     (tmp_path / "a.exe d" / "b.exe").write_bytes(b"implant")
-    found = _judge(str(tmp_path / "a.exe d" / "b.exe") + " -q", task=task, first_look=True)
-    assert not found.fact.attrs.get("allowlisted") and found.fact.attrs["signature_no_file"]
+    command = str(tmp_path / "a.exe d" / "b.exe") + " -q"
+    found = _judge(command, task=task, first_look=True, signer=_only_signed(tmp_path / "a.exe"))
+    assert found.bucket == "REVIEW" and found.fact.attrs["signed"] is False
+
+
+def _only_signed(*paths):
+    return lambda p: MS if p in map(str, paths) else {
+        "signed": False, "verified": False, "trusted_ms": False, "status": "NotSigned", "signer": ""}
+
+
+@pytest.mark.parametrize("answer", ["NotSigned", "error", "unanswered"])
+@pytest.mark.parametrize("task", [True, False], ids=["task", "service"])
+def test_a_second_file_does_not_hide_what_the_first_one_is(tmp_path, monkeypatch, task, answer):
+    monkeypatch.setenv("SPYSCAN_X", "real")
+    for name in ("a.exe", "a.exe d/b.exe", "%SPYSCAN_X%/c.exe", "real/c.exe"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(b"x")
+    for command, files in ((rf"{tmp_path}\a.exe d\b.exe", ("a.exe", r"a.exe d\b.exe")),
+                           (rf"{tmp_path}\%SPYSCAN_X%\c.exe", (r"%SPYSCAN_X%\c.exe", r"real\c.exe"))):
+        for bad in files:                       # whichever of the two it is
+            def signer(p):
+                if p != rf"{tmp_path}\{bad}":
+                    return MS
+                return {"signed": False if answer == "NotSigned" else None, "verified": None,
+                        "trusted_ms": False, "status": answer, "signer": ""}
+            found = _judge(command, task=task, first_look=True, signer=signer)
+            assert not found.fact.attrs.get("allowlisted"), (command, bad)
+            assert answer != "NotSigned" or found.bucket == "REVIEW", (command, bad)
+        assert _judge(command, task=task, first_look=True).fact.attrs["allowlisted"]
+
+
+def test_too_many_files_are_not_called_good(tmp_path):
+    command = str(tmp_path / "a.exe")
+    for _ in range(12):
+        Path(command).write_bytes(b"x")
+        command += " x.exe"
+    asked = []
+    found = _judge(command, task=True, first_look=True, signer=lambda p: asked.append(p) or MS)
+    assert len(asked) <= 8 and not found.fact.attrs.get("allowlisted")
+
+
+def test_a_renamed_host_past_the_limit_loses_its_pass_too(monkeypatch):
+    monkeypatch.setattr(signature, "own_names", lambda p: ["cmd"])
+    entry = Fact("autoruns", "k", "autostart", "x", {
+        "entry": "x", "image_path": r"C:\Tools\updater.exe", "verified": True,
+        "signer": "Microsoft Windows", "launch_string": r"C:\Tools\updater.exe /c C:\Users\Public\x.bat"})
+    found, = build_findings([], [entry], IOCMatcher([], []), signer=lambda p: MS, max_enrich=0,
+                            allowlist=Allowlist(), log=lambda *a: None, first_look=True)
+    assert found.bucket == "REVIEW" and not found.fact.attrs.get("allowlisted")
 
 
 @pytest.mark.parametrize("command", [
@@ -186,6 +296,9 @@ def test_a_program_named_without_exe_does_not_vouch_for_the_one_it_starts(comman
 
 def test_a_tab_ends_the_program_name():
     assert exe_from_command("cmd\t/c C:\\x\\a.exe") == "cmd"
+    # an odd Unicode space is a letter of the name, as it is to Windows
+    assert exe_from_command("cmd\u00a0x /c a") == "cmd\u00a0x"
+    assert exe_from_command("C:\\x\\cmd\u00a0x /c a") == "C:\\x\\cmd\u00a0x"
 
 
 def test_a_host_named_by_a_variable(monkeypatch):

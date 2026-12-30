@@ -64,22 +64,36 @@ def host_name(path: str) -> str:
 
 
 # A script host by its path without .exe: C:\Windows\System32\cmd /c C:\x\a.exe
-_HOST_FIRST = re.compile(r'(?:(?:(?!\.exe| [-/])[^"])*[\\/])?(' + "|".join(sorted(_SCRIPT_HOSTS))
+# but not cmd in "mshta http://x/cmd": the first one counts, within one path
+_HOST_FIRST = re.compile(r'(?:(?:[a-z]:)?(?:(?!\.exe| [-/])[^":])*?[\\/])??(' + "|".join(sorted(_SCRIPT_HOSTS))
                          + r")(?=[ \t/]|$)", re.IGNORECASE)
 
 
-def _args(cmd: str) -> str:
-    """Whatever a command line passes after its program ('' if nothing)."""
+def _split(cmd: str, image: str) -> tuple[str, str]:
+    """A command line as its program and whatever it passes after that. ``image`` is the
+    file the fact is known to run ('' if only the command line says)."""
     c = str(cmd or "").strip()
-    host = _HOST_FIRST.match(c)
-    end = host.end() if host else len(exe_from_command(c)) + c.startswith('"')
-    return c[end:].strip('" \t,;')
+    named = exe_from_command(c)
+    host = _HOST_FIRST.match(c) if re.search(r"[\\/]", named) else None
+    end = host.end() if host else len(named) + c.startswith('"')
+    stem = re.escape(ntpath.basename(image).lower().removesuffix(".exe"))
+    if stem and (known := re.search(rf'(?:^|[\\/"]){stem}(?:\.exe)?(?=["\s]|$)', c, re.IGNORECASE)):
+        end = min(end, known.end())
+    return c[:end].strip('"'), c[end:].strip('" \t,;')
 
 
 def _launches(attrs: dict) -> list[str]:
     """Every command line a fact holds: autostart, process, scheduled task, service."""
     return [str(c) for c in (attrs.get("launch_string"), *(attrs.get("cmdlines") or []),
                              attrs.get("task_to_run"), attrs.get("path")) if c]
+
+
+def _splits(attrs: dict) -> list[tuple[str, str]]:
+    return [_split(l, image_path_of(attrs)) for l in _launches(attrs)]
+
+
+def passes_arguments(attrs: dict) -> bool:
+    return any(args for _, args in _splits(attrs))
 
 
 def _program(attrs: dict) -> str:
@@ -109,15 +123,13 @@ def _runs_foreign_payload(attrs: dict) -> bool:
     temp/AppData path the image itself is not in (audit #4)."""
     image = _program(attrs)
     launches = _launches(attrs)
-    if is_script_host(attrs) and any(_args(l) for l in launches):
+    if is_script_host(attrs) and passes_arguments(attrs):
         return True
     if not is_tempish(image) and any(is_tempish(l) for l in launches):
         return True
     # "forfiles /c C:\\x\\a.exe": named without .exe, and handed a program to start
-    if any(".exe" in _args(l).lower() for l in launches
-           if not exe_from_command(l).lower().endswith(".exe")):
-        return True
-    return False
+    return any(".exe" in args.lower() for program, args in _splits(attrs)
+               if not program.lower().endswith(".exe"))
 
 
 def script_host_args(attrs: dict) -> list[str]:
@@ -125,7 +137,7 @@ def script_host_args(attrs: dict) -> list[str]:
     rundll32...), or [] when the image is not one. Used by first look (#18)."""
     if not is_script_host(attrs):
         return []
-    return [a for l in _launches(attrs) if (a := _args(l))]
+    return [args for _, args in _splits(attrs) if args]
 
 
 def _is_ms_signed(attrs: dict) -> bool:

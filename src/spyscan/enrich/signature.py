@@ -38,7 +38,12 @@ def parse_status(line: str) -> dict:
 
 
 def resolve_image(path: str) -> str:
-    """The real on-disk file a fact's image path names, or '' if none is found.
+    """The first of ``files_named``, or '' if none is found."""
+    return next(iter(files_named(path)), "")
+
+
+def files_named(path: str) -> list[str]:
+    """The real on-disk files a fact's image path can mean: one, or none, or two.
 
     Registry values are REG_EXPAND_SZ (``%windir%\\...``) and Winlogon/Run entries
     often name a bare program (``explorer.exe``, ``rundll32.exe``) that Windows
@@ -50,12 +55,12 @@ def resolve_image(path: str) -> str:
     p = expand_percent(given)
     if p != given and ntpath.isabs(given) and os.path.isfile(given):
         # a folder really named %NAME%. If the other file exists too, which one runs
-        # depends on who starts it: neither signature may speak for the entry
-        return "" if os.path.isfile(p) else given
+        # depends on who starts it
+        return [given] + [p] * os.path.isfile(p)
     if not p:
-        return ""
+        return []
     if ntpath.dirname(p):
-        return p if os.path.isfile(p) else ""
+        return [p] * os.path.isfile(p)
     names = [p] if "." in p else [p, p + ".exe"]
     root = os.environ.get("SystemRoot") or os.environ.get("windir") or ""
     dirs = [ntpath.join(root, "System32"), root] if root else []
@@ -64,18 +69,22 @@ def resolve_image(path: str) -> str:
         for n in names:
             cand = ntpath.join(d, n)
             if os.path.isfile(cand):
-                return cand
-    return ""
+                return [cand]
+    return []
 
 
-def own_names(path: str) -> list[str]:
+def own_names(path: str) -> list[str] | None:
     """What a Microsoft-signed file calls itself, so that a renamed copy still tells.
 
     Read from the file, where it is part of what is signed. Windows' own version calls
-    prefer a language file beside the program, which anyone can put there."""
+    prefer a language file beside the program, which anyone can put there. A file that is
+    no program has none; None if it is one and they cannot be read."""
     import pefile
     names = []
     try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"MZ":
+                return []
         with contextlib.closing(pefile.PE(path, fast_load=True)) as pe:
             pe.parse_data_directories(
                 [pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
@@ -84,7 +93,7 @@ def own_names(path: str) -> list[str]:
                     names += [table.entries.get(k, b"").decode("utf-8", "replace").strip("\0 ")
                               for k in (b"InternalName", b"OriginalFilename")]
     except (OSError, ValueError, pefile.PEFormatError):
-        return []
+        return None
     return sorted({n for name in names if (n := host_name(name))})
 
 
@@ -93,7 +102,8 @@ def authenticode(path: str) -> dict:         # impure edge
     # text: NTFS names may hold ' ; and the typographic quotes PowerShell also
     # treats as quotes, so interpolation is command injection in the scanner's
     # (often elevated) context.
-    target = resolve_image(path)
+    # a full path that is there is that file, also with a %NAME% in it
+    target = path if ntpath.isabs(path) and os.path.isfile(path) else resolve_image(path)
     if not target:
         # Nothing on disk to look at: UNKNOWN, not unsigned (a failed probe must
         # score the same as no probe on the signature axis).
@@ -104,5 +114,7 @@ def authenticode(path: str) -> dict:         # impure edge
     # A timeout / PowerShell error comes back as b"" -> parse_status('') -> unknown.
     verdict = parse_status(out.decode("utf-8-sig", errors="replace").strip())
     verdict["file_names"] = own_names(target) if verdict["trusted_ms"] else []
+    if verdict["file_names"] is None:            # it may be a renamed script host
+        return {**_UNKNOWN, "status": UNANSWERED}
     # still unknown to the scoring, but the user is told (service._summary)
     return {**verdict, "status": UNANSWERED} if verdict["status"] == "unknown" else verdict

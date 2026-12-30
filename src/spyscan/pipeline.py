@@ -1,15 +1,14 @@
 # src/spyscan/pipeline.py
 from __future__ import annotations
-import os
 import re
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
-from spyscan.collectors.base import exe_from_command, expand_percent
+from spyscan.collectors.base import exe_from_command
 from spyscan.finding import Finding
 from spyscan.diff import diff_facts
 from spyscan.score import score_fact, no_resolvable_parent
 from spyscan.rules.ioc import IOCMatcher
-from spyscan.allowlist import Allowlist, runs_powershell, script_host_args
+from spyscan.allowlist import Allowlist, passes_arguments, runs_powershell, script_host_args
 from spyscan.enrich import signature as _signature
 from spyscan.enrich import hashing as _hashing
 from spyscan.resources import bundle_dir
@@ -97,16 +96,39 @@ def _exe_path_for(f: Fact) -> str:
     return image_path_of(f.attrs)
 
 
-def _names_two_files(f: Fact, path: str) -> bool:
-    """Whether a task's or service's command line can also mean a longer path that is
-    there: C:\\x\\a.exe d\\b.exe is a.exe told "d\\b.exe", or b.exe in the folder "a.exe d".
-    A signed a.exe must not vouch for the other."""
+_MAX_FILES = 8
+
+
+def _files_for(f: Fact) -> list[str]:
+    """Every file on disk that a fact's program can be; its bare path if none is found.
+
+    A task or service command line without quotes can also mean a longer path that is
+    there: C:\\x\\a.exe d\\b.exe is a.exe told "d\\b.exe", or b.exe in the folder "a.exe d"."""
+    path = _exe_path_for(f)
+    files = _signature.files_named(path)
+    # a.exe,d\\b.exe: that name, or a.exe to a part of Windows that reads a list there
+    if listed := re.search(r"\.exe(?=[,;])", path, re.IGNORECASE):
+        files += _signature.files_named(path[:listed.end()])
     command = str(f.attrs.get("task_to_run") or f.attrs.get("path") or "").strip()
-    if f.kind not in ("scheduled_task", "service") or command.startswith('"'):
-        return False
-    ends = [m.end() for m in re.finditer(r"\.exe", command, re.IGNORECASE)]
-    longer = [expand_percent(command[:n]) for n in ends if n > len(_exe_path_for(f))]
-    return any(os.path.isfile(p) for p in longer)
+    if f.kind in ("scheduled_task", "service") and not command.startswith('"'):
+        for m in re.finditer(r"(?<=\S)(?=[ \t]|$)", command):     # each place a name can end
+            if m.start() > len(path) and re.search(r"[\\/]", path):
+                files += _signature.files_named(command[:m.start()])
+    return list(dict.fromkeys(files)) or [path]
+
+
+def _worst_signature(files: list[str], signer) -> tuple[str, dict]:
+    """The file with the worst answer, and that answer: a second file must neither vouch
+    for an unsigned one nor hide it. Unsigned, then unknown, then signed, then Microsoft's."""
+    def rank(answer):
+        signed = answer[1].get("signed")
+        return 0 if signed is False else 1 if signed is None else 3 if answer[1].get("trusted_ms") else 2
+    answers = [(p, signer(p)) for p in files[:_MAX_FILES]]
+    if len(files) > _MAX_FILES:
+        answers.append((files[_MAX_FILES], {"signed": None, "status": _signature.UNANSWERED}))
+    path, sig = min(answers, key=rank)
+    names = {n for _, s in answers for n in s.get("file_names") or ()}
+    return path, {**sig, "file_names": sorted(names)} if names else sig
 
 
 def _is_enrich_candidate(finding: "Finding") -> bool:
@@ -317,23 +339,31 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         log(f"  [enrich] {len(candidates)} candidates, cap {max_enrich}: "
             f"skipping {skipped} (raise max_enrich to enrich more)")
         for fd in candidates[max_enrich:]:
-            fd.fact.attrs["signature_over_limit"] = True
+            a = fd.fact.attrs
+            a["signature_over_limit"] = True
+            if a.get("allowlisted") and passes_arguments(a):
+                # passed on autorunsc's word: a renamed script host still tells by its own name
+                a["file_names"] = _signature.own_names(_files_for(fd.fact)[0]) or []
+                if a.get("first_look") and _script_payload(a):
+                    a["script_payload"] = True
+                _apply_allowlist(a, fd.fact.entity_key, allowlist, fd.fact.observed)
+                r = score_fact(fd.fact)
+                fd.score, fd.bucket, fd.reasons = r["score"], r["bucket"], r["reasons"]
         candidates = candidates[:max_enrich]
 
     # Defender is opt-in AND heavy (per-file MpCmdRun ~2 min), so it is capped hard
     # at defender_max -- the most-suspicious candidates first (list is score-desc).
     defender_used = defender_skipped = 0
     for fd in candidates:
-        path = _exe_path_for(fd.fact)
         # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
         # Defender see the same file the signer does (audit #10)
-        path = _signature.resolve_image(path) or path
+        files = _files_for(fd.fact)
+        path = files[0]
         a = fd.fact.attrs
         try:
-            unclear = _names_two_files(fd.fact, path)
-            if unclear:
-                a["signature_no_file"] = True
-            sig = {} if unclear else signer(path)
+            path, sig = _worst_signature(files, signer)
+            if len(files) > 1 and sig.get("signed") is None and a.get("verified"):
+                a.update(signed=None, verified=None, trusted_ms=False)   # said of one file only
             if sig.get("status") == _signature.UNANSWERED:
                 a["signature_unanswered"] = True
             # A determinate probe (signed is True/False) replaces the cheap autoruns
@@ -356,7 +386,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # it costs nothing by default -- the shipped allowlist has none, and the
         # known-bad hash-IOC engine was deliberately dropped, so allowlist is the
         # only consumer of sha256.
-        if allowlist.sha256 and not a.get("sha256"):
+        if allowlist.sha256 and not a.get("sha256") and len(files) == 1:
             h = _hashing.sha256(path)
             if h:
                 a["sha256"] = h

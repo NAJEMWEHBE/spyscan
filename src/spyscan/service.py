@@ -170,7 +170,10 @@ def collect_all(ctx: ScanContext, log=print) -> list:
             log(f"  [warn] collector {c.name} failed: {e}")
             # autorunsc is an optional extra; without it the native collector runs
             if not isinstance(e, _autoruns.NotInstalled):
-                ctx.problems.append(f"{_PART.get(c.name, c.name)}: {e}")
+                part = _PART.get(c.name, c.name)
+                if c.name == "autoruns" and "autostart" not in ctx.covered:
+                    part = "the fuller autostart list"      # the built-in check still runs
+                ctx.problems.append(f"{part}: {e}")
     return facts
 
 
