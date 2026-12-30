@@ -12,7 +12,7 @@ from spyscan.allowlist import Allowlist, host_name
 from spyscan.collectors import autoruns, services_tasks
 from spyscan.collectors import autostart_native as native
 from spyscan.collectors.base import ScanContext, exe_from_command
-from spyscan.enrich import signature
+from spyscan.enrich import hashing, signature
 from spyscan.facts import Fact
 from spyscan.pipeline import build_findings
 from spyscan.proc import is_admin
@@ -136,6 +136,11 @@ def test_a_payload_named_after_a_script_host_does_not_hide_itself(command):
         assert _judge(command, task=True, first_look=first_look).bucket == "REVIEW"
 
 
+def test_the_first_script_host_in_a_command_is_the_one_that_runs():
+    found = _judge(r"C:\Windows\System32\wscript data/x/cmd", task=True, first_look=False)
+    assert not found.fact.attrs.get("allowlisted")
+
+
 @pytest.mark.parametrize("exe,names,command", [
     (r"C:\Tools\updater.exe", ["powershell"], r"C:\Tools\updater -w hidden -c C:\ProgramData\x.exe"),
     (r"C:\Tools\updater.exe", ["powershell"], r"%TOOLS%\updater C:\ProgramData\cmd"),
@@ -171,6 +176,93 @@ def test_both_readings_of_a_comma_count(tmp_path, sep):
         found, = build_findings([], run, IOCMatcher([], []), signer=_only_signed(good),
                                 allowlist=Allowlist(), log=lambda *a: None, first_look=True)
         assert found.bucket == "REVIEW" and found.fact.attrs["signed"] is False
+
+
+def _two_files(tmp_path):
+    (tmp_path / "a.exe").write_bytes(b"x")
+    (tmp_path / "a.exe d").mkdir()
+    (tmp_path / "a.exe d" / "b.exe").write_bytes(b"x")
+    return rf"{tmp_path}\a.exe d\b.exe", str(tmp_path / "a.exe"), str(tmp_path / "a.exe d" / "b.exe")
+
+
+@pytest.mark.parametrize("decoy", ["NotSigned", "unanswered"])
+@pytest.mark.parametrize("bad", [0, 1], ids=["first", "second"])
+def test_defender_sees_every_file_an_entry_can_mean(tmp_path, bad, decoy):
+    command, *files = _two_files(tmp_path)
+    vendor = {**MS, "trusted_ms": False, "signer": "CN=Vendor"}
+    facts = services_tasks._parse_services(f'Name,DisplayName,PathName\r\nS,S,"{command}"\r\n'.encode())
+    for defender_max in (1, 10):              # the files of one entry count as one scan
+        found, = build_findings(
+            [], facts, IOCMatcher([], []), allowlist=Allowlist(), log=lambda *a: None, first_look=True,
+            signer=lambda p: vendor if p == files[bad] else {
+                "signed": False if decoy == "NotSigned" else None, "status": decoy},
+            defender=lambda p: {"defender_hit": p == files[bad], "threat": "X" * (p == files[bad]),
+                                "scanned": p == files[bad]}, defender_max=defender_max)
+        a = found.fact.attrs
+        assert a["defender_hit"] and a["threat"] == "X" and found.bucket != "INFO"
+
+
+def test_one_file_that_cannot_be_asked_about_does_not_hide_the_other(tmp_path):
+    command, one, _two = _two_files(tmp_path)
+
+    def signer(p):
+        if p != one:
+            raise OSError("odd")
+        return _only_signed()(p)
+    found = _judge(command, task=True, first_look=True, signer=signer)
+    assert found.bucket == "REVIEW" and found.fact.attrs["signed"] is False
+
+
+def test_every_file_adds_its_own_names_and_none_its_hash(tmp_path, monkeypatch):
+    command, one, _two = _two_files(tmp_path)
+    monkeypatch.setattr(hashing, "sha256", lambda p: "ab")
+    facts = services_tasks._parse_tasks(f'TaskName,Task To Run\r\n\\T,"{command}"\r\n'.encode())
+    found, = build_findings([], facts, IOCMatcher([], []), log=lambda *a: None,
+                            signer=lambda p: {**MS, "file_names": ["cmd"] if p == one else ["other"]},
+                            allowlist=Allowlist(sha256=["ab"]))
+    assert found.fact.attrs["file_names"] == ["cmd", "other"]
+    assert not found.fact.attrs.get("allowlisted")
+
+
+def _verified_by_autorunsc(image, command):
+    return Fact("autoruns", "k", "autostart", "x", {
+        "entry": "x", "image_path": image, "verified": True, "signer": "Microsoft Windows",
+        "launch_string": command})
+
+
+@pytest.mark.parametrize("max_enrich", [0, 50], ids=["past-the-limit", "within"])
+@pytest.mark.parametrize("failure", [None, OSError("odd")], ids=["unreadable", "error"])
+def test_autorunsc_does_not_vouch_for_a_program_that_cannot_be_read(monkeypatch, max_enrich, failure):
+    def own_names(p):
+        if failure:
+            raise failure
+    monkeypatch.setattr(signature, "own_names", own_names)
+    entry = _verified_by_autorunsc(r"C:\Tools\updater.exe", r"C:\Tools\updater.exe /c C:\Windows\x.bat")
+    found, = build_findings([], [entry], IOCMatcher([], []), max_enrich=max_enrich,
+                            signer=lambda p: {"signed": None, "status": signature.UNANSWERED},
+                            allowlist=Allowlist(), log=lambda *a: None)
+    assert found.bucket == "REVIEW" and not found.fact.attrs.get("allowlisted")
+
+
+def test_autorunsc_vouches_for_one_file_only(tmp_path):
+    (tmp_path / "a.exe").write_bytes(b"x")
+    longer = tmp_path / "a.exe,d" / "b.exe"
+    longer.parent.mkdir()
+    longer.write_bytes(b"x")
+    found, = build_findings([], [_verified_by_autorunsc(str(longer), str(longer))], IOCMatcher([], []),
+                            signer=lambda p: {"signed": None, "status": "error"},
+                            allowlist=Allowlist(), log=lambda *a: None)
+    assert not found.fact.attrs.get("allowlisted")
+
+
+def test_a_longer_path_counts_in_a_run_key_too(tmp_path):
+    (tmp_path / "a.exe").write_bytes(b"x")
+    (tmp_path / "a.exe, d").mkdir()
+    (tmp_path / "a.exe, d" / "b.bat").write_bytes(b"x")
+    run = native._parse_run([("HKCU", "native", "Run", "v", rf"{tmp_path}\a.exe, d\b.bat")])
+    found, = build_findings([], run, IOCMatcher([], []), signer=_only_signed(tmp_path / "a.exe"),
+                            allowlist=Allowlist(), log=lambda *a: None, first_look=True)
+    assert found.bucket == "REVIEW" and found.fact.attrs["signed"] is False
 
 
 @windows
@@ -424,6 +516,13 @@ def test_only_administrators_can_write_beside_the_copy():
             assert rights == {"SY": "FA", "BA": "FA", "OW": "FR"}, sddl
             assert path != folder or sddl.startswith("O:BA"), sddl
     assert not Path(folder).exists()
+
+
+def test_a_refused_autorunsc_is_not_said_to_cost_the_built_in_check(tool, tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "COLLECTORS", [autoruns.AutorunsCollector()])
+    ctx = ScanContext(root=tmp_path, now=0.0)
+    service.collect_all(ctx, log=lambda *a: None)
+    assert ctx.problems[0].startswith("the fuller autostart list: ")
 
 
 def test_an_autorunsc_that_cannot_be_read_is_named(tool, tmp_path, monkeypatch):

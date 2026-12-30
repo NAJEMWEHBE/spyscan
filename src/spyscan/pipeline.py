@@ -24,6 +24,8 @@ def _default_allowlist_path() -> Path:
 # Attrs of the signer result we copy onto a fact when enriching.
 _SIGNER_ATTRS = ("signed", "verified", "trusted_ms", "signer", "file_names")
 # Attrs of the defender result we copy onto a fact when enriching.
+# the signature attrs of a fact nobody can vouch for
+_NOBODYS_WORD = {"signed": None, "verified": None, "trusted_ms": False}
 _DEFENDER_ATTRS = ("defender_hit", "threat")
 # Persistence-class fact kinds where a vanished baseline entry is notable (possible
 # exfil-then-cleanup). Ephemeral kinds (process/connection/device_use) churn normally
@@ -102,15 +104,15 @@ _MAX_FILES = 8
 def _files_for(f: Fact) -> list[str]:
     """Every file on disk that a fact's program can be; its bare path if none is found.
 
-    A task or service command line without quotes can also mean a longer path that is
-    there: C:\\x\\a.exe d\\b.exe is a.exe told "d\\b.exe", or b.exe in the folder "a.exe d"."""
+    A command line without quotes can also mean a longer path that is there: C:\\x\\a.exe d\\b.exe is a.exe told "d\\b.exe", or b.exe in the folder "a.exe d"."""
     path = _exe_path_for(f)
     files = _signature.files_named(path)
     # a.exe,d\\b.exe: that name, or a.exe to a part of Windows that reads a list there
     if listed := re.search(r"\.exe(?=[,;])", path, re.IGNORECASE):
         files += _signature.files_named(path[:listed.end()])
-    command = str(f.attrs.get("task_to_run") or f.attrs.get("path") or "").strip()
-    if f.kind in ("scheduled_task", "service") and not command.startswith('"'):
+    command = str(f.attrs.get("task_to_run") or f.attrs.get("path")
+                  or f.attrs.get("launch_string") or "").strip()
+    if f.kind in ("scheduled_task", "service", "autostart") and not command.startswith('"'):
         for m in re.finditer(r"(?<=\S)(?=[ \t]|$)", command):     # each place a name can end
             if m.start() > len(path) and re.search(r"[\\/]", path):
                 files += _signature.files_named(command[:m.start()])
@@ -123,12 +125,33 @@ def _worst_signature(files: list[str], signer) -> tuple[str, dict]:
     def rank(answer):
         signed = answer[1].get("signed")
         return 0 if signed is False else 1 if signed is None else 3 if answer[1].get("trusted_ms") else 2
-    answers = [(p, signer(p)) for p in files[:_MAX_FILES]]
+    unanswered = {"signed": None, "status": _signature.UNANSWERED}
+
+    def ask(p):
+        try:
+            return signer(p)
+        except Exception:                         # unknown -- never crash the scan
+            return unanswered
+    answers = [(p, ask(p)) for p in files[:_MAX_FILES]]
     if len(files) > _MAX_FILES:
-        answers.append((files[_MAX_FILES], {"signed": None, "status": _signature.UNANSWERED}))
+        answers.append((files[_MAX_FILES], unanswered))
     path, sig = min(answers, key=rank)
     names = {n for _, s in answers for n in s.get("file_names") or ()}
     return path, {**sig, "file_names": sorted(names)} if names else sig
+
+
+def _defender_says(files: list[str], defender) -> dict:
+    """Defender's answer for every file an entry can mean: the first hit counts."""
+    said = {"defender_hit": False, "threat": "", "scanned": len(files) <= _MAX_FILES}
+    for p in files[:_MAX_FILES]:
+        try:
+            dv = defender(p)
+        except Exception:
+            dv = {"scanned": False}
+        if dv.get("defender_hit"):
+            return dv
+        said["scanned"] &= dv.get("scanned") is not False
+    return said
 
 
 def _is_enrich_candidate(finding: "Finding") -> bool:
@@ -343,7 +366,12 @@ def build_findings(baseline: list[Fact], current: list[Fact],
             a["signature_over_limit"] = True
             if a.get("allowlisted") and passes_arguments(a):
                 # passed on autorunsc's word: a renamed script host still tells by its own name
-                a["file_names"] = _signature.own_names(_files_for(fd.fact)[0]) or []
+                try:
+                    a["file_names"] = _signature.own_names(_files_for(fd.fact)[0])
+                except Exception:
+                    a["file_names"] = None
+                if a["file_names"] is None:
+                    a.update(_NOBODYS_WORD)
                 if a.get("first_look") and _script_payload(a):
                     a["script_payload"] = True
                 _apply_allowlist(a, fd.fact.entity_key, allowlist, fd.fact.observed)
@@ -358,26 +386,25 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
         # Defender see the same file the signer does (audit #10)
         files = _files_for(fd.fact)
-        path = files[0]
         a = fd.fact.attrs
-        try:
-            path, sig = _worst_signature(files, signer)
-            if len(files) > 1 and sig.get("signed") is None and a.get("verified"):
-                a.update(signed=None, verified=None, trusted_ms=False)   # said of one file only
-            if sig.get("status") == _signature.UNANSWERED:
-                a["signature_unanswered"] = True
-            # A determinate probe (signed is True/False) replaces the cheap autoruns
-            # signal. An UNKNOWN probe (signed is None: timeout/error) must NOT clobber
-            # an existing determinate signal to None -- e.g. an autoruns '(Not verified)'
-            # would lose its unsigned penalty. Failed probe = no probe: copy nothing.
-            if sig.get("signed") is not None:
-                for k in _SIGNER_ATTRS:
-                    if k in sig:
-                        a[k] = sig[k]
-            elif "signed" in sig and a.get("verified") is None and not a.get("signature_unanswered"):
-                a["signature_no_file"] = True    # nothing there to check, or no such file type
-        except Exception:
-            a["signature_unanswered"] = True      # unknown -- never crash the scan
+        path, sig = _worst_signature(files, signer)
+        unanswered = sig.get("status") == _signature.UNANSWERED
+        # autorunsc spoke of one file, and not of what a script host is told to run
+        if (sig.get("signed") is None and a.get("verified")
+                and (len(files) > 1 or unanswered and passes_arguments(a))):
+            a.update(_NOBODYS_WORD)
+        if unanswered:
+            a["signature_unanswered"] = True
+        # A determinate probe (signed is True/False) replaces the cheap autoruns
+        # signal. An UNKNOWN probe (signed is None: timeout/error) must NOT clobber
+        # an existing determinate signal to None -- e.g. an autoruns '(Not verified)'
+        # would lose its unsigned penalty. Failed probe = no probe: copy nothing.
+        if sig.get("signed") is not None:
+            for k in _SIGNER_ATTRS:
+                if k in sig:
+                    a[k] = sig[k]
+        elif "signed" in sig and a.get("verified") is None and not a.get("signature_unanswered"):
+            a["signature_no_file"] = True    # nothing there to check, or no such file type
         if a.get("first_look") and _script_payload(a):
             a["script_payload"] = True            # a renamed script host is known only now
         # hash enrichment: compute the file's sha256 so a user sha256/md5 allowlist
@@ -396,14 +423,11 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # most-suspicious first.
         if defender is not None:
             if defender_used < defender_max:
-                try:
-                    dv = defender(path)
-                    for k in _DEFENDER_ATTRS:
-                        if k in dv:
-                            a[k] = dv[k]
-                    if dv.get("scanned") is False:
-                        a["defender_unanswered"] = True
-                except Exception:
+                dv = _defender_says(files, defender)
+                for k in _DEFENDER_ATTRS:
+                    if k in dv:
+                        a[k] = dv[k]
+                if dv.get("scanned") is False:
                     a["defender_unanswered"] = True
                 defender_used += 1
             else:
