@@ -22,7 +22,7 @@ def _default_allowlist_path() -> Path:
     return bundle_dir("config", "allowlist.json")
 
 # Attrs of the signer result we copy onto a fact when enriching.
-_SIGNER_ATTRS = ("signed", "verified", "trusted_ms", "signer")
+_SIGNER_ATTRS = ("signed", "verified", "trusted_ms", "signer", "file_names")
 # Attrs of the defender result we copy onto a fact when enriching.
 _DEFENDER_ATTRS = ("defender_hit", "threat")
 # Persistence-class fact kinds where a vanished baseline entry is notable (possible
@@ -301,6 +301,8 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                 a["signature_no_file"] = True    # nothing there to check, or no such file type
         except Exception:
             a["signature_unanswered"] = True      # unknown -- never crash the scan
+        if a.get("first_look") and _script_payload(a):
+            a["script_payload"] = True            # a renamed script host is known only now
         # hash enrichment: compute the file's sha256 so a user sha256/md5 allowlist
         # rule can match process/driver/service facts too (autoruns already ships a
         # hash from autorunsc). GATED on the allowlist actually having hash rules, so

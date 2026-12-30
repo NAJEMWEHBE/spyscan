@@ -33,6 +33,18 @@ def test_only_percent_names_are_filled_in(monkeypatch, tmp_path):
     assert signature.resolve_image(str(tmp_path / "%SPYSCAN_NOT_SET%" / "a.exe")) == ""
 
 
+def test_a_folder_literally_named_like_a_variable(monkeypatch, tmp_path):
+    monkeypatch.setenv("SPYSCAN_X", "real")
+    (tmp_path / "%SPYSCAN_X%").mkdir()
+    literal = tmp_path / "%SPYSCAN_X%" / "a.exe"
+    literal.write_bytes(b"implant")
+    assert signature.resolve_image(str(literal)) == str(literal)
+    # a signed file where the filled-in name points: nobody can say which one runs
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "a.exe").write_bytes(b"signed")
+    assert signature.resolve_image(str(literal)) == ""
+
+
 # 2. Microsoft's PowerShell does not vouch for the script it is handed
 def _judge(command, *, task, first_look):
     if task:
@@ -54,6 +66,30 @@ def _judge(command, *, task, first_look):
     r"-f C:\Users\Public\x.ps1"])
 def test_a_hidden_script_is_shown(task, first_look, args):
     assert _judge(f"{PS} {args}", task=task, first_look=first_look).bucket == "REVIEW"
+
+
+@pytest.mark.parametrize("first_look", [True, False], ids=["first-look", "with-baseline"])
+@pytest.mark.parametrize("command,names", [
+    (r"%ComSpec% /c C:\Users\Public\x.bat", ["cmd"]),
+    (r'""C:\Windows\System32\cmd.exe""/c C:\Users\Public\x.bat', ["cmd"]),
+    (PS + " -w hidden -f x.ps1", []),
+    (r"C:\Tools\updater.exe -w hidden -f x.ps1", ["powershell"]),       # a renamed copy
+    (r"C:\Tools\updater.exe /c C:\Users\Public\x.bat", ["cmd"])])
+def test_a_disguised_script_host_is_shown(monkeypatch, command, names, first_look):
+    monkeypatch.setenv("ComSpec", r"C:\Windows\System32\cmd.exe")
+    monkeypatch.setitem(MS, "file_names", names)
+    assert _judge(command, task=True, first_look=first_look).bucket == "REVIEW"
+
+
+@windows
+def test_a_renamed_program_still_tells_its_name(tmp_path):
+    system = Path(os.environ["SystemRoot"], "System32")
+    for real, name in (("cmd.exe", "cmd"), ("rundll32.exe", "rundll32"),
+                       (r"WindowsPowerShell\v1.0\powershell.exe", "powershell")):
+        shutil.copyfile(system / real, tmp_path / "updater.exe")
+        for path in (system / real, tmp_path / "updater.exe"):
+            said = signature.authenticode(str(path))
+            assert said["trusted_ms"] and name in said["file_names"], path
 
 
 @pytest.mark.parametrize("command", [
@@ -81,8 +117,12 @@ def tool(tmp_path, monkeypatch):
     return exe
 
 
-def test_a_planted_autorunsc_is_not_started(tool, tmp_path, monkeypatch):
-    monkeypatch.setattr(signature, "authenticode", lambda p: {"trusted_ms": False})
+@pytest.mark.parametrize("said", [
+    {"trusted_ms": False, "file_names": ["sysinternals autoruns"]},
+    {"trusted_ms": True, "file_names": ["cmd"]},              # cmd.exe under its name
+    {"trusted_ms": True}])
+def test_a_planted_autorunsc_is_not_started(tool, tmp_path, monkeypatch, said):
+    monkeypatch.setattr(signature, "authenticode", lambda p: said)
     monkeypatch.setattr(autoruns.subprocess, "run", lambda *a, **k: pytest.fail("it ran"))
     assert not autoruns.autorunsc_available()
     ctx = ScanContext(root=tmp_path, now=0.0)
@@ -120,10 +160,30 @@ def test_the_file_that_was_checked_is_the_file_that_runs(tool, monkeypatch):
     assert not seen[-1].parent.exists()                       # nothing left behind
 
 
-@windows
-def test_a_real_microsoft_program_passes_and_runs(tool):
-    shutil.copyfile(Path(os.environ["SystemRoot"], "System32", "where.exe"), tool)
+def test_the_real_autorunsc_is_accepted(tool, monkeypatch):
+    monkeypatch.setattr(signature, "authenticode", lambda p: {
+        "trusted_ms": True, "file_names": ["sysinternals autoruns", "autoruns"]})
     assert autoruns.autorunsc_available()
-    autoruns.gather()
-    tool.write_bytes(tool.read_bytes()[:-1] + b"!")            # one byte changed
+    monkeypatch.setattr(autoruns, "_SIZE_LIMIT", 3)            # smaller than the file
     assert not autoruns.autorunsc_available()
+    with pytest.raises(PermissionError):
+        autoruns.gather()
+
+
+@windows
+def test_another_microsoft_program_under_its_name_is_refused(tool):
+    shutil.copyfile(Path(os.environ["SystemRoot"], "System32", "cmd.exe"), tool)
+    assert signature.authenticode(str(tool))["trusted_ms"]
+    assert not autoruns.autorunsc_available()
+    with pytest.raises(PermissionError):
+        autoruns.gather()
+
+
+@windows
+@pytest.mark.parametrize("admin", [True, False])
+def test_an_elevated_scan_keeps_its_copy_where_only_administrators_write(monkeypatch, admin):
+    monkeypatch.setattr(autoruns, "is_admin", lambda: admin)
+    folder = autoruns._private_parent()
+    assert (folder is not None) is admin
+    if admin:
+        assert Path(folder) == Path(os.environ["ProgramFiles"])

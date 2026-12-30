@@ -1,8 +1,8 @@
 from __future__ import annotations
-import contextlib, csv, ctypes, io, os, shutil, subprocess, tempfile
+import contextlib, csv, ctypes, io, os, subprocess, tempfile
 from pathlib import Path
 from spyscan.facts import Fact, make_key
-from spyscan.proc import NO_WINDOW
+from spyscan.proc import NO_WINDOW, is_admin
 from spyscan.resources import app_base, is_frozen   # bundle_dir dropped: nothing is bundled
 from spyscan.collectors.base import Collector, ScanContext, is_tempish
 
@@ -65,11 +65,30 @@ def _resolve_autorunsc() -> Path:
 AUTORUNSC = _resolve_autorunsc()
 
 
+_SIZE_LIMIT = 20_000_000                                  # the real one has 1.5 MB
+
+
 def microsofts_own(path) -> bool:
-    """Whether a file carries Microsoft's own valid signature. autorunsc is looked for
-    in places other programs can write to, and it runs with the scanner's rights."""
+    """Whether a file really is Microsoft's autorunsc: its valid signature, and the name
+    inside what is signed. It is looked for in places other programs can write to and
+    runs with the scanner's rights. The signature alone would let in cmd.exe under
+    this name, which runs a command of the user's choice when it starts."""
     from spyscan.enrich.signature import authenticode     # it imports collectors.base
-    return bool(authenticode(str(path)).get("trusted_ms"))
+    said = authenticode(str(path))
+    return bool(said.get("trusted_ms")) and "sysinternals autoruns" in (
+        said.get("file_names") or ())
+
+
+def _private_parent() -> str | None:
+    """Where the private copy's folder goes: None is the user's own Temp folder. An
+    elevated scan must not use that one: the user's other programs can swap any
+    folder in it, so there it is Program Files, as HKLM names it."""
+    if not is_admin():
+        return None
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion") as k:
+        return winreg.QueryValueEx(k, "ProgramFilesDir")[0]
 
 
 @contextlib.contextmanager
@@ -99,7 +118,7 @@ def autorunsc_available() -> bool:
     double-reporting the same autostarts."""
     try:
         exe = Path(_resolve_autorunsc())
-        return exe.exists() and microsofts_own(exe)
+        return exe.exists() and exe.stat().st_size <= _SIZE_LIMIT and microsofts_own(exe)
     except OSError:
         return False
 
@@ -121,16 +140,21 @@ def gather() -> bytes:                       # impure edge (integration-tested)
         raise FileNotFoundError(f"autorunsc not found at {exe}")
     # Checked and run as a locked copy in a folder only this account can write to: the
     # original could be swapped after the check, or load a DLL planted beside it.
-    with tempfile.TemporaryDirectory(prefix="spyscan-") as folder:
+    with open(exe, "rb") as f:
+        content = f.read(_SIZE_LIMIT + 1)
+    refused = PermissionError(f"{exe} is not proven to be Microsoft's autorunsc, "
+                              "so it was not started")
+    if len(content) > _SIZE_LIMIT:
+        raise refused
+    with tempfile.TemporaryDirectory(prefix="spyscan-", dir=_private_parent()) as folder:
         copy = Path(folder) / "autorunsc64.exe"
-        shutil.copyfile(exe, copy)
+        copy.write_bytes(content)
         with _locked(copy):
             if not microsofts_own(copy):
-                raise PermissionError(f"{exe} is not proven to be Microsoft's, "
-                                      "so it was not started")
+                raise refused
             out = subprocess.run(
                 [str(copy), "-accepteula", "-a", "*", "-c", "-h", "-s", "-nobanner"],
-                capture_output=True, timeout=180, creationflags=NO_WINDOW)
+                capture_output=True, timeout=180, creationflags=NO_WINDOW, cwd=folder)
     return out.stdout
 
 def _decode(raw: bytes) -> str:

@@ -21,7 +21,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from spyscan.facts import IMAGE_PATH_ATTRS, image_path_of
-from spyscan.collectors.base import exe_from_command, is_tempish
+from spyscan.collectors.base import exe_from_command, expand_percent, is_tempish
 
 # Fact attrs that hold an on-disk image path (tested against path_globs). The ONE
 # list lives in facts.py and is shared with the enrichment pass (audit #2).
@@ -57,19 +57,17 @@ def is_microsoft_signer(signer: str) -> bool:
     return cn.strip().lower() in _MS_SIGNER_CNS
 
 
-def _host_name(path: str) -> str:
-    """'C:/Windows/System32/cmd.exe' -> 'cmd'; 'powershell' -> 'powershell'."""
-    base = ntpath.basename(str(path or "").strip().strip('"')).lower()
-    return base[:-4] if base.endswith(".exe") else base
+def host_name(path: str) -> str:
+    """'C:/Windows/System32/cmd.exe' -> 'cmd'; '%ComSpec%' and 'Cmd.Exe.MUI' too."""
+    base = ntpath.basename(expand_percent(str(path or "").strip().strip('"'))).lower()
+    return base.removesuffix(".mui").removesuffix(".exe")
 
 
-def _args_after(cmd: str, host: str) -> str:
-    """Whatever a command line passes AFTER the host program ('' if nothing)."""
+def _args(cmd: str) -> str:
+    """Whatever a command line passes after its program ('' if nothing)."""
     c = str(cmd or "").strip()
-    # the host as the program token: 'cmd', 'cmd.exe', '...\cmd.exe"' followed by
-    # a space or the end -- never a substring of a folder ('WindowsPowerShell\')
-    m = re.search(re.escape(host) + r'(?:\.exe)?"?(?=\s|$)', c, re.IGNORECASE)
-    return c[m.end():].strip() if m else ""
+    end = len(exe_from_command(c)) + c.startswith('"')
+    return c[end:].strip('" \t,;')
 
 
 def _launches(attrs: dict) -> list[str]:
@@ -84,14 +82,20 @@ def _program(attrs: dict) -> str:
     return exe_from_command(str(command)) if command else image_path_of(attrs)
 
 
+def is_script_host(attrs: dict) -> bool:
+    """Whether a fact's program is one of _SCRIPT_HOSTS, by its name or by the name
+    in its own signed version info (a renamed copy)."""
+    return not _SCRIPT_HOSTS.isdisjoint(
+        {host_name(_program(attrs)), *(attrs.get("file_names") or ())})
+
+
 def _runs_foreign_payload(attrs: dict) -> bool:
     """True when what the entry RUNS is not just the signed binary itself: a
     script/proxy host given any argument, or a launch string that reaches into a
     temp/AppData path the image itself is not in (audit #4)."""
     image = _program(attrs)
     launches = _launches(attrs)
-    host = _host_name(image)
-    if host in _SCRIPT_HOSTS and any(_args_after(l, host) for l in launches):
+    if is_script_host(attrs) and any(_args(l) for l in launches):
         return True
     if not is_tempish(image) and any(is_tempish(l) for l in launches):
         return True
@@ -101,10 +105,9 @@ def _runs_foreign_payload(attrs: dict) -> bool:
 def script_host_args(attrs: dict) -> list[str]:
     """The arguments each launch hands a script/proxy host (powershell, cmd,
     rundll32...), or [] when the image is not one. Used by first look (#18)."""
-    host = _host_name(_program(attrs))
-    if host not in _SCRIPT_HOSTS:
+    if not is_script_host(attrs):
         return []
-    return [a for l in _launches(attrs) if (a := _args_after(l, host))]
+    return [a for l in _launches(attrs) if (a := _args(l))]
 
 
 def _is_ms_signed(attrs: dict) -> bool:

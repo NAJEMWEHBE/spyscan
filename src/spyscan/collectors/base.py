@@ -1,6 +1,7 @@
 from __future__ import annotations
 import csv
 import io
+import os
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -68,8 +69,16 @@ def has_csv_column(raw: bytes, column: str) -> bool:
 
 
 # ".exe" that ends a program's name, not one inside a folder name (a.exe.d\\b.exe):
-# the end, a separator, or a switch glued on (cmd.exe/c).
-_EXE_END = re.compile(r'\.exe(?=$|[\s,;"]|/\w+(?:[\s:]|$))', re.IGNORECASE)
+# the end, what Windows splits at, or a switch glued on (cmd.exe/c). A comma or an odd
+# Unicode space is an ordinary letter in a folder name.
+_EXE_END = re.compile(r'\.exe(?=$|[ \t"]|[,;](?:[ \t]|$)|/\w+(?:[ \t:]|$))', re.IGNORECASE)
+
+
+def expand_percent(path: str) -> str:
+    """Fill in %NAME% like Windows does. os.path.expandvars also fills in $NAME, which
+    to Windows is a plain folder name: an implant in such a folder would have some
+    other, properly signed file checked in its place."""
+    return re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), path)
 
 
 def exe_from_command(cmd: str) -> str:
@@ -90,8 +99,7 @@ def exe_from_command(cmd: str) -> str:
     m = _EXE_END.search(c)
     if m:
         return c[:m.end()]
-    parts = c.split()
-    return parts[0] if parts else c
+    return re.split(r"[ \t]+", c, maxsplit=1)[0]
 
 
 @dataclass(frozen=True)

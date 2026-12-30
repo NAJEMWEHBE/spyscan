@@ -33,7 +33,7 @@ def _desktop(monkeypatch, me, explorers):
     ([(1, "PC\\Sara")], "PC\\Sara"),        # started with another account's password
     ([(1, "pc\\ADMIN")], ""),
     ([(2, "PC\\Sara")], ""),                # signed in elsewhere, not at this desktop
-    ([(1, None)], ""),
+    ([(1, None)], proc.UNNAMED_USER),         # someone, but Windows does not say who
     ([], "")])
 def test_whose_desktop_this_is(monkeypatch, explorers, other):
     _desktop(monkeypatch, "PC\\Admin", explorers)

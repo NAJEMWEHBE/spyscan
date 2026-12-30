@@ -36,6 +36,9 @@ def _session_of(pid: int | None) -> int:
                                                ctypes.byref(out)) else -1
 
 
+UNNAMED_USER = "a user whose name Windows did not give"
+
+
 def other_desktop_user() -> str:
     """Who is signed in at this desktop, if spyscan runs as someone else ('' if not).
 
@@ -44,11 +47,13 @@ def other_desktop_user() -> str:
     try:
         me, session = psutil.Process().username(), _session_of(None)
         for p in psutil.process_iter(["pid", "name", "username"]):
-            user = p.info["username"]
-            if ((p.info["name"] or "").lower() == "explorer.exe" and user
+            user = p.info["username"] or UNNAMED_USER
+            if ((p.info["name"] or "").lower() == "explorer.exe"
                     and user.lower() != me.lower() and _session_of(p.info["pid"]) == session):
                 return user
-    except (psutil.Error, OSError, AttributeError):
+    except (psutil.Error, OSError):
+        return UNNAMED_USER
+    except AttributeError:                       # not Windows: tests only
         pass
     return ""
 

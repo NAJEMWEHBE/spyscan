@@ -1,10 +1,10 @@
 from __future__ import annotations
 import ntpath
 import os
-import re
 
 from spyscan import powershell
-from spyscan.allowlist import is_microsoft_signer
+from spyscan.allowlist import host_name, is_microsoft_signer
+from spyscan.collectors.base import expand_percent
 
 # Statuses that say nothing about the FILE's signature: the probe could not read
 # it ('' = file missing / PowerShell printed only the separator) or cannot judge
@@ -36,13 +36,6 @@ def parse_status(line: str) -> dict:
             "signer": signer, "trusted_ms": trusted_ms}
 
 
-def _expand(path: str) -> str:
-    """Fill in %NAME% like Windows does. os.path.expandvars also fills in $NAME, which
-    to Windows is a plain folder name: an implant in such a folder would have some
-    other, properly signed file checked in its place."""
-    return re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), path)
-
-
 def resolve_image(path: str) -> str:
     """The real on-disk file a fact's image path names, or '' if none is found.
 
@@ -52,7 +45,12 @@ def resolve_image(path: str) -> str:
     System32 and PATH -- never the current directory (a planted file there must
     not stand in for the real one).
     """
-    p = _expand(str(path or "").strip().strip('"'))
+    given = str(path or "").strip().strip('"')
+    p = expand_percent(given)
+    if p != given and ntpath.isabs(given) and os.path.isfile(given):
+        # a folder really named %NAME%. If the other file exists too, which one runs
+        # depends on who starts it: neither signature may speak for the entry
+        return "" if os.path.isfile(p) else given
     if not p:
         return ""
     if ntpath.dirname(p):
@@ -80,9 +78,14 @@ def authenticode(path: str) -> dict:         # impure edge
         # score the same as no probe on the signature axis).
         return dict(_UNKNOWN)
     ps = ("$s=Get-AuthenticodeSignature -LiteralPath $data;"
-          "\"$($s.Status)|$($s.SignerCertificate.Subject)\"")
+          "\"$($s.Status)|$($s.SignerCertificate.Subject)\";"
+          "$v=(Get-Item -LiteralPath $data -Force).VersionInfo;"
+          "\"$($v.InternalName)|$($v.OriginalFilename)\"")
     out = powershell.run(ps, target, timeout=20)
     # A timeout / PowerShell error comes back as b"" -> parse_status('') -> unknown.
-    verdict = parse_status(out.decode("utf-8-sig", errors="replace").strip())
+    said, _, names = out.decode("utf-8-sig", errors="replace").strip().partition("\n")
+    verdict = parse_status(said)
+    # what the file calls itself: part of what is signed, so a renamed copy still tells
+    verdict["file_names"] = [n for part in names.split("|") if (n := host_name(part))]
     # still unknown to the scoring, but the user is told (service._summary)
     return {**verdict, "status": UNANSWERED} if verdict["status"] == "unknown" else verdict

@@ -38,6 +38,11 @@ def test_collector_registered():
     ("C:\\x\\a.exe.bak -q", "C:\\x\\a.exe.bak"),
     ("C:\\Program Files\\App\\a.exe -run b.exe", "C:\\Program Files\\App\\a.exe"),
     ("cmd.exe/c start b.exe", "cmd.exe"),
+    # a comma, semicolon or odd space is an ordinary letter in a folder name
+    ("C:\\x\\a.exe,d\\b.exe -q", "C:\\x\\a.exe,d\\b.exe"),
+    ("C:\\x\\a.exe;d\\b.exe", "C:\\x\\a.exe;d\\b.exe"),
+    ("C:\\x\\a.exe\u00a0d\\b.exe -q", "C:\\x\\a.exe\u00a0d\\b.exe"),
+    ("a.exe; b.exe", "a.exe"),
 ])
 def test_exe_from_command(cmd, expected):
     assert _exe_from_command(cmd) == expected
