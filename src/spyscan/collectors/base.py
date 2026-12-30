@@ -1,6 +1,7 @@
 from __future__ import annotations
 import csv
 import io
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,6 +67,11 @@ def has_csv_column(raw: bytes, column: str) -> bool:
     return column in (h.strip() for h in header)
 
 
+# ".exe" that ends a program's name, not one inside a folder name (a.exe.d\\b.exe):
+# the end, a separator, or a switch glued on (cmd.exe/c).
+_EXE_END = re.compile(r'\.exe(?=$|[\s,;"]|/\w+(?:[\s:]|$))', re.IGNORECASE)
+
+
 def exe_from_command(cmd: str) -> str:
     """Best-effort image path out of a launch command (Run value, service
     PathName, task action).
@@ -81,10 +87,9 @@ def exe_from_command(cmd: str) -> str:
     if c[0] == '"':
         end = c.find('"', 1)
         return c[1:end] if end > 0 else c[1:]
-    low = c.lower()
-    idx = low.find(".exe")
-    if idx != -1:
-        return c[:idx + 4]
+    m = _EXE_END.search(c)
+    if m:
+        return c[:m.end()]
     parts = c.split()
     return parts[0] if parts else c
 

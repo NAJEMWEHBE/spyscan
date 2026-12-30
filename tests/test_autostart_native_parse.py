@@ -31,6 +31,13 @@ def test_collector_registered():
     ("C:\\tools\\noext -flag", "C:\\tools\\noext"),
     ("", ""),
     ('"unterminated', "unterminated"),
+    # a folder named like a program must not hide the program inside it
+    ("C:\\x\\a.exe.d\\b.exe -q", "C:\\x\\a.exe.d\\b.exe"),
+    ("C:\\x\\a.exe\\b.exe", "C:\\x\\a.exe\\b.exe"),
+    ("C:/x/a.exe/b.exe -q", "C:/x/a.exe/b.exe"),
+    ("C:\\x\\a.exe.bak -q", "C:\\x\\a.exe.bak"),
+    ("C:\\Program Files\\App\\a.exe -run b.exe", "C:\\Program Files\\App\\a.exe"),
+    ("cmd.exe/c start b.exe", "cmd.exe"),
 ])
 def test_exe_from_command(cmd, expected):
     assert _exe_from_command(cmd) == expected

@@ -93,6 +93,7 @@ def test_a_startup_folder_that_cannot_be_opened_is_named_and_a_missing_one_is_no
 def test_an_autorunsc_that_prints_nothing_is_named(pc, monkeypatch):
     # the native collector steps aside for it, so no autostart entry was checked at all
     (pc / "autorunsc64.exe").write_bytes(b"inert")
+    monkeypatch.setattr(autoruns, "microsofts_own", lambda path: True)
     monkeypatch.setattr(service, "COLLECTORS",
                         [native.AutostartNativeCollector(), autoruns.AutorunsCollector()])
     gaps, clean = _first_look(pc)

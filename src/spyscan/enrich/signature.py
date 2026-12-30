@@ -1,6 +1,7 @@
 from __future__ import annotations
 import ntpath
 import os
+import re
 
 from spyscan import powershell
 from spyscan.allowlist import is_microsoft_signer
@@ -35,6 +36,13 @@ def parse_status(line: str) -> dict:
             "signer": signer, "trusted_ms": trusted_ms}
 
 
+def _expand(path: str) -> str:
+    """Fill in %NAME% like Windows does. os.path.expandvars also fills in $NAME, which
+    to Windows is a plain folder name: an implant in such a folder would have some
+    other, properly signed file checked in its place."""
+    return re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), path)
+
+
 def resolve_image(path: str) -> str:
     """The real on-disk file a fact's image path names, or '' if none is found.
 
@@ -44,7 +52,7 @@ def resolve_image(path: str) -> str:
     System32 and PATH -- never the current directory (a planted file there must
     not stand in for the real one).
     """
-    p = os.path.expandvars(str(path or "").strip().strip('"'))
+    p = _expand(str(path or "").strip().strip('"'))
     if not p:
         return ""
     if ntpath.dirname(p):

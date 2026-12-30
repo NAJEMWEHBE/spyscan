@@ -1,5 +1,5 @@
 from __future__ import annotations
-import csv, io, os, subprocess
+import contextlib, csv, ctypes, io, os, shutil, subprocess, tempfile
 from pathlib import Path
 from spyscan.facts import Fact, make_key
 from spyscan.proc import NO_WINDOW
@@ -65,12 +65,41 @@ def _resolve_autorunsc() -> Path:
 AUTORUNSC = _resolve_autorunsc()
 
 
+def microsofts_own(path) -> bool:
+    """Whether a file carries Microsoft's own valid signature. autorunsc is looked for
+    in places other programs can write to, and it runs with the scanner's rights."""
+    from spyscan.enrich.signature import authenticode     # it imports collectors.base
+    return bool(authenticode(str(path)).get("trusted_ms"))
+
+
+@contextlib.contextmanager
+def _locked(path: Path):
+    """Keep a file (and the folders above it) from being changed, moved or deleted."""
+    if os.name != "nt":                                   # tests only
+        yield
+        return
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                              ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    generic_read, share_read, open_existing = 0x80000000, 1, 3
+    h = k.CreateFileW(str(path), generic_read, share_read, None, open_existing, 0, None)
+    if h == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        k.CloseHandle(h)
+
+
 def autorunsc_available() -> bool:
-    """True when a user-provided autorunsc is resolvable, so autoruns will run the fuller
-    Sysinternals sweep. `autostart_native` reads this to step aside and avoid
+    """True when a user-provided autorunsc that is Microsoft's own is found, so autoruns
+    will run the fuller Sysinternals sweep. `autostart_native` reads this to step aside and avoid
     double-reporting the same autostarts."""
     try:
-        return Path(_resolve_autorunsc()).exists()
+        exe = Path(_resolve_autorunsc())
+        return exe.exists() and microsofts_own(exe)
     except OSError:
         return False
 
@@ -90,9 +119,18 @@ def gather() -> bytes:                       # impure edge (integration-tested)
     # collectors instead of crashing.
     if not Path(exe).exists():
         raise FileNotFoundError(f"autorunsc not found at {exe}")
-    out = subprocess.run(
-        [str(exe), "-accepteula", "-a", "*", "-c", "-h", "-s", "-nobanner"],
-        capture_output=True, timeout=180, creationflags=NO_WINDOW)
+    # Checked and run as a locked copy in a folder only this account can write to: the
+    # original could be swapped after the check, or load a DLL planted beside it.
+    with tempfile.TemporaryDirectory(prefix="spyscan-") as folder:
+        copy = Path(folder) / "autorunsc64.exe"
+        shutil.copyfile(exe, copy)
+        with _locked(copy):
+            if not microsofts_own(copy):
+                raise PermissionError(f"{exe} is not proven to be Microsoft's, "
+                                      "so it was not started")
+            out = subprocess.run(
+                [str(copy), "-accepteula", "-a", "*", "-c", "-h", "-s", "-nobanner"],
+                capture_output=True, timeout=180, creationflags=NO_WINDOW)
     return out.stdout
 
 def _decode(raw: bytes) -> str:
@@ -200,7 +238,11 @@ class AutorunsCollector(Collector):
     name = "autoruns"
 
     def gather(self, ctx: ScanContext) -> bytes:
-        raw = gather()
+        try:
+            raw = gather()
+        except PermissionError as e:
+            ctx.problems.append(f"the fuller autostart list: {e}")
+            raise
         if "Entry Location" not in _decode(raw):
             # autostart_native stepped aside for it, so nothing else covers these
             ctx.problems.append("autostart entries: autorunsc gave no list")

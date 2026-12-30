@@ -112,7 +112,7 @@ def score_fact(f: Fact) -> dict:
         # signal, and only climbs to REVIEW with a second one (unsigned, temp...)
         add(2, "persistence entry not proven Microsoft-signed (first look, no baseline)")
     if a.get("script_payload"):
-        add(3, "script/proxy host launches a payload from a user-writable or remote place")
+        add(3, "script/proxy host launches a hidden payload, or one from a user-writable or remote place")
     if a.get("is_new"):
         if f.kind in _PERSISTENCE_KINDS:
             add(_NEW_PERSISTENCE_WEIGHT, "new persistence entry since baseline")

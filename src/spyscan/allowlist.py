@@ -21,7 +21,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from spyscan.facts import IMAGE_PATH_ATTRS, image_path_of
-from spyscan.collectors.base import is_tempish
+from spyscan.collectors.base import exe_from_command, is_tempish
 
 # Fact attrs that hold an on-disk image path (tested against path_globs). The ONE
 # list lives in facts.py and is shared with the enrichment pass (audit #2).
@@ -72,13 +72,24 @@ def _args_after(cmd: str, host: str) -> str:
     return c[m.end():].strip() if m else ""
 
 
+def _launches(attrs: dict) -> list[str]:
+    """Every command line a fact holds: autostart, process, scheduled task, service."""
+    return [str(c) for c in (attrs.get("launch_string"), *(attrs.get("cmdlines") or []),
+                             attrs.get("task_to_run"), attrs.get("path")) if c]
+
+
+def _program(attrs: dict) -> str:
+    """The program a fact runs. A task or service holds a whole command line."""
+    command = attrs.get("task_to_run") or attrs.get("path")
+    return exe_from_command(str(command)) if command else image_path_of(attrs)
+
+
 def _runs_foreign_payload(attrs: dict) -> bool:
     """True when what the entry RUNS is not just the signed binary itself: a
     script/proxy host given any argument, or a launch string that reaches into a
     temp/AppData path the image itself is not in (audit #4)."""
-    image = image_path_of(attrs)
-    launches = [str(attrs.get("launch_string") or "")] + [
-        str(c) for c in (attrs.get("cmdlines") or [])]
+    image = _program(attrs)
+    launches = _launches(attrs)
     host = _host_name(image)
     if host in _SCRIPT_HOSTS and any(_args_after(l, host) for l in launches):
         return True
@@ -90,14 +101,10 @@ def _runs_foreign_payload(attrs: dict) -> bool:
 def script_host_args(attrs: dict) -> list[str]:
     """The arguments each launch hands a script/proxy host (powershell, cmd,
     rundll32...), or [] when the image is not one. Used by first look (#18)."""
-    host = _host_name(image_path_of(attrs))
+    host = _host_name(_program(attrs))
     if host not in _SCRIPT_HOSTS:
         return []
-    launches = [str(attrs.get("launch_string") or "")] + [
-        str(c) for c in (attrs.get("cmdlines") or [])]
-    if attrs.get("task_to_run"):
-        launches.append(str(attrs["task_to_run"]))
-    return [a for l in launches if (a := _args_after(l, host))]
+    return [a for l in _launches(attrs) if (a := _args_after(l, host))]
 
 
 def _is_ms_signed(attrs: dict) -> bool:

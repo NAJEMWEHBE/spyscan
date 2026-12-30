@@ -89,18 +89,19 @@ def test_gather_resolves_fresh_not_the_import_time_constant(monkeypatch, tmp_pat
     installed.write_bytes(b"MZ")                     # exists NOW; did not at import time
     monkeypatch.setattr(autoruns, "AUTORUNSC", tmp_path / "stale" / "autorunsc64.exe")
     monkeypatch.setattr(autoruns, "_resolve_autorunsc", lambda: installed)
+    monkeypatch.setattr(autoruns, "microsofts_own", lambda path: True)
 
     seen = {}
 
     def fake_run(argv, **kw):
-        seen["argv"] = argv
+        seen["ran"] = Path(argv[0]).read_bytes()
         class _R:
             stdout = b""
         return _R()
 
     monkeypatch.setattr(autoruns.subprocess, "run", fake_run)
     autoruns.gather()                                # must NOT raise on the stale path
-    assert seen["argv"][0] == str(installed)         # ran the freshly-resolved binary
+    assert seen["ran"] == b"MZ"                      # ran the freshly-resolved binary
     assert autoruns.autorunsc_available() is True    # and agrees with the step-aside probe
 
 

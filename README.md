@@ -26,7 +26,7 @@ Three detection engines add points to **one score** per entity (each signal adds
 2. **signature/IOC** — known mercenary-spyware domains (matched against the Windows DNS cache: a connection to an IP resolved from a listed domain, or a cached lookup of one) + implant daemon names (Pegasus/Predator/Candiru, cited from Amnesty/Citizen Lab; most target phones, so on Windows they rarely fire), Authenticode signing, Windows Defender second-opinion,
 3. **behavioral** — temp-path / unsigned / no-parent / hidden-window or encoded PowerShell / live cam-mic / tripped decoys.
 
-Buckets: **ALERT ≥8 · REVIEW 4–7 · INFO <4.** A verified Microsoft signature floors a finding to INFO, with three exceptions: the signer must be Microsoft's own (not the *Hardware Compatibility Publisher* that signs third-party drivers); the entry must run only itself (a script host such as PowerShell, cmd or rundll32 given arguments, or a launch string reaching into temp/AppData, is not floored; for a scheduled task or a service only the program is judged, see [Honest limits](#honest-limits)); and a known-bad signal (Defender hit / IOC name / tripped decoy) always overrides the floor (no signed-malware bypass). A new persistence entry (autostart, service, task, driver) scores +4, so it reaches REVIEW on its own; a new process or connection scores +3. Loopback/ephemeral connections are floored to benign so the report doesn't drown in churn.
+Buckets: **ALERT ≥8 · REVIEW 4–7 · INFO <4.** A verified Microsoft signature floors a finding to INFO, with three exceptions: the signer must be Microsoft's own (not the *Hardware Compatibility Publisher* that signs third-party drivers); the entry must run only itself (a script host such as PowerShell, cmd or rundll32 given arguments, or a launch string reaching into temp/AppData, is not floored); and a known-bad signal (Defender hit / IOC name / tripped decoy) always overrides the floor (no signed-malware bypass). A new persistence entry (autostart, service, task, driver) scores +4, so it reaches REVIEW on its own; a new process or connection scores +3. Loopback/ephemeral connections are floored to benign so the report doesn't drown in churn.
 
 ---
 
@@ -92,7 +92,7 @@ A baseline taken on a PC that is already being watched would record the spyware 
 .\.venv\Scripts\spyscan triage      # or the app's "First look (no baseline)" button
 ```
 
-It scores what is there now on absolute signals: every autostart, service, scheduled task and driver is scored, and the 150 most suspicious get a signature check (the result says how many were left out); one that is not proven Microsoft-signed scores +2, and climbs to REVIEW or ALERT only with a second signal (unsigned, runs from temp/AppData, an autostart entry whose script host, such as PowerShell or rundll32, launches a payload from a user folder or the web, a known-bad indicator). A signed vendor tool alone stays INFO. It never writes `baseline.db`. Expect more to review than a baseline scan, and read the [safety notes](#if-you-think-someone-is-watching-you) first.
+It scores what is there now on absolute signals: every autostart, service, scheduled task and driver is scored, and the 150 most suspicious get a signature check (the result says how many were left out); one that is not proven Microsoft-signed scores +2, and climbs to REVIEW or ALERT only with a second signal (unsigned, runs from temp/AppData, an autostart entry whose script host, such as PowerShell or rundll32, launches a hidden payload, or one from a user folder or the web, a known-bad indicator). A signed vendor tool alone stays INFO. It never writes `baseline.db`. Expect more to review than a baseline scan, and read the [safety notes](#if-you-think-someone-is-watching-you) first.
 
 ### Standalone app
 
@@ -205,6 +205,7 @@ the OS API hands back, and does not resolve it further):
 
 **Want the full sweep?** Install Sysinternals Autoruns yourself and put `autorunsc64.exe` on
 your `PATH`, in `C:\Program Files\Sysinternals`, or in a `tools\` folder next to `SpyScan.exe`.
+It is started only if it carries Microsoft's own valid signature.
 spyscan picks it up on the **next scan** — no restart needed, all three locations behave the
 same — runs the full `-a *` sweep, and `autostart_native` steps aside, so the registry /
 Startup / Winlogon / WMI entries are not reported twice. Services, drivers and scheduled tasks
@@ -221,7 +222,7 @@ expect those to appear from two sources.
 
 ## Honest limits
 
-- For a scheduled task or a service, a Microsoft signature is judged on the program alone, not on what its command tells it to do: a task that has PowerShell run a hidden script can show as INFO. Look through Task Scheduler yourself if you suspect one.
+- Some of Windows' own programs can start another program and are still trusted on their Microsoft signature (`forfiles` and `msiexec`, for example), so a task or service using one can show as INFO. Look through Task Scheduler yourself if you suspect one.
 - **Usermode scanner, not a kernel EDR.** Advanced/zero-click implants can hide from usermode enumeration. A clean result is **not** proof the device is clean.
 - **Autostart coverage is a subset**, not the full ASEP surface — see [Autostart coverage](#autostart-coverage-what-it-checks-and-what-it-does-not) for exactly which locations go unchecked and how to close the gap.
 - IOC feeds go stale fast (actors rotate infra) — that's why baseline-diff + behavior carry the weight, not signatures alone.

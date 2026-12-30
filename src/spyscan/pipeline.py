@@ -1,5 +1,6 @@
 # src/spyscan/pipeline.py
 from __future__ import annotations
+import re
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
 from spyscan.collectors.base import exe_from_command
@@ -125,17 +126,21 @@ def _is_enrich_candidate(finding: "Finding") -> bool:
 # user-writable folders, a network share, a URL, inline script or base64.
 _PAYLOAD_PLACES = ("\\users\\", "\\programdata\\", "\\appdata\\", "\\temp\\",
                    "http://", "https://", "vbscript:", "javascript:")
-_ENCODED_FLAGS = frozenset({"-e", "-ec", "-en", "-enc", "-encodedcommand"})
+# PowerShell takes any short form of a switch, after a / or any dash
+_SWITCH = re.compile(r"(?:^|\s)[-/\u2013-\u2015](\w+)")
+_HIDDEN = re.compile(r"(?:^|\s)[-/\u2013-\u2015]w[a-z]*[\s:]+[\"']?(?:hidden|1)\b")
 
 
 def _script_payload(a: dict) -> bool:
-    """True when a script/proxy host is handed a payload from a user-writable or
-    remote place (rundll32 with a System32 DLL is not; with a ProgramData one is)."""
+    """True when a script/proxy host is handed a hidden payload, or one from a
+    user-writable or remote place (rundll32 with a System32 DLL is not; with a
+    ProgramData one is)."""
     for args in script_host_args(a):
         low = args.lower()
         if low.startswith("\\\\") or " \\\\" in low or any(p in low for p in _PAYLOAD_PLACES):
             return True
-        if any(t in _ENCODED_FLAGS for t in low.split()):
+        if _HIDDEN.search(low) or any(t == "ec" or "encodedcommand".startswith(t)
+                                      for t in _SWITCH.findall(low)):
             return True
     return False
 
