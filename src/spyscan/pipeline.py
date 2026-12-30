@@ -248,6 +248,10 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                                 attack_id=f.attack_id))
 
     # --- second pass: scoped + capped signature/Defender enrichment ---
+    for fd in findings:
+        if (fd.fact.kind in _PERSISTENCE_KINDS and not _exe_path_for(fd.fact)
+                and (first_look or fd.fact.attrs.get("is_new"))):
+            fd.fact.attrs["signature_no_file"] = True      # names no file to check
     candidates = [fd for fd in findings if _is_enrich_candidate(fd)]
     if first_look:
         # ties: third-party images before Windows' own (nearly all Microsoft)

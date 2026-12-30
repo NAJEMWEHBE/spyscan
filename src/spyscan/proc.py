@@ -18,6 +18,14 @@ import subprocess
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def is_admin() -> bool:
+    """Whether this process holds administrator rights."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except AttributeError:                       # not Windows: tests only
+        return True
+
+
 def system_tool(*parts: str) -> str:
     """Full path of a tool in System32. Asks Windows, not %SystemRoot%, which
     whoever started spyscan can set."""

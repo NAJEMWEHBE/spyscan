@@ -12,7 +12,9 @@ _THREAT_RE = re.compile(r"\b([A-Za-z][\w\-]*:[A-Za-z0-9]+/[\w\.\!\-@]+)")
 # Anchored: "found 10 threats" must NOT read as the clean "0 threats" (audit #14).
 _CLEAN_RE = re.compile(r"\bno threats\b|(?<![\d,.])\b0 threats\b", re.IGNORECASE)
 
-# MpCmdRun -Scan exit codes: 0 = no threats, 2 = threats found.
+# MpCmdRun -Scan exit codes: 0 = no threats, 2 = threats found OR the scan failed
+# (Defender off, file gone), which only the text tells apart.
+_FAILED_RE = re.compile(r"\bhr\s*=\s*0x[0-9a-f]+", re.IGNORECASE)
 _EXIT_THREATS_FOUND = 2
 
 
@@ -25,6 +27,8 @@ def parse_status(out: str, returncode: int | None = None) -> dict:
     """
     text = (out or "").strip()
     m = _THREAT_RE.search(text)
+    if not m and _FAILED_RE.search(text):
+        return {"defender_hit": False, "threat": "", "scanned": False}
     if returncode == _EXIT_THREATS_FOUND:
         return {"defender_hit": True,
                 "threat": m.group(1).strip() if m else "threat (name not reported)"}
@@ -52,6 +56,6 @@ def scan_file(path: str) -> dict:                # impure edge (best-effort)
                              capture_output=True, text=True, timeout=120,
                              creationflags=NO_WINDOW)
         said = parse_status(out.stdout.strip(), out.returncode)
-        return {**said, "scanned": said["defender_hit"] or out.returncode in (0, _EXIT_THREATS_FOUND)}
+        return {"scanned": said["defender_hit"] or out.returncode == 0, **said}
     except Exception:
         return {"defender_hit": False, "threat": "", "scanned": False}

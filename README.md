@@ -198,7 +198,8 @@ the OS API hands back, and does not resolve it further):
 - **svchost-hosted services** record only `svchost.exe -k <group> -p` — the per-service
   `Parameters\ServiceDll` under `HKLM\SYSTEM\CurrentControlSet\Services` is never read, so
   swapping that DLL changes nothing spyscan diffs.
-- **Scheduled tasks** are enumerated completely, but `schtasks` reports many actions as
+- **Scheduled tasks** are listed completely only when SpyScan runs as administrator: Windows hides
+  some from everyone else, and the result then says so. `schtasks` also reports many actions as
   `"COM handler"` rather than a path, so for those tasks the executed code is never resolved,
   no signature can be checked (the result counts them) and the temp-path signal cannot fire.
 

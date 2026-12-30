@@ -39,9 +39,13 @@ class BaselineStore:
 
     def load_baseline(self) -> list[Fact]:
         with self._connect() as c:
+            c.text_factory = bytes           # decoded below, where a bad row is named
             rows = c.execute("SELECT fact_json FROM baseline").fetchall()
         try:
-            return [Fact.from_dict(json.loads(r[0])) for r in rows]
+            facts = [Fact.from_dict(json.loads(r[0])) for r in rows]
+            if not all(isinstance(v, str) for f in facts for v in (f.collector, f.entity_key, f.kind, f.label)):
+                raise TypeError("a name is not text")
+            return facts
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             raise sqlite3.DatabaseError(f"a saved entry cannot be read: {e}") from e
 

@@ -274,7 +274,7 @@ def _with_entry_gaps(gaps: dict, findings: list[Finding], run: str, limit: int) 
     said = []
     for mark, check, why in (
             ("signature_over_limit", "signature", f"{run} checks the {limit} most suspicious"),
-            ("signature_no_file", "signature", "no file found there, or a kind that carries none"),
+            ("signature_no_file", "signature", "no file named or found, or a kind that carries none"),
             ("defender_over_limit", "Defender scan", f"{run} scans the {DEFENDER_LIMIT} most suspicious"),
             ("defender_unanswered", "Defender scan", "it gave no answer")):
         n = sum(1 for f in findings if f.fact.attrs.get(mark))

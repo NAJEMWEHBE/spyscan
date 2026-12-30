@@ -13,6 +13,10 @@ from spyscan.facts import Fact
 _TEMPISH = ("\\appdata\\local\\temp\\", "\\windows\\temp\\", "\\appdata\\roaming\\")
 
 
+# How the registry says a list has ended; any other error means it was cut short.
+NO_MORE_ITEMS = 259
+
+
 def is_tempish(path: str) -> bool:
     """True if ``path`` sits under a temp/AppData location (case-insensitive)."""
     low = (path or "").lower()

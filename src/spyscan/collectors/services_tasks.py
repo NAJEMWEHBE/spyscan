@@ -2,7 +2,7 @@ from __future__ import annotations
 import csv, io, subprocess
 from spyscan import powershell
 from spyscan.facts import Fact, make_key
-from spyscan.proc import NO_WINDOW, system_tool
+from spyscan.proc import NO_WINDOW, is_admin, system_tool
 from spyscan.collectors.base import Collector, ScanContext, decode_console, has_csv_column, is_tempish
 
 name = "services_tasks"
@@ -157,6 +157,10 @@ class ServicesTasksCollector(Collector):
                                   ("tasks", "TaskName", "scheduled tasks")):
             if not has_csv_column(raw.get(key, b""), column):
                 ctx.problems.append(f"{part}: Windows gave no list")
+            elif key == "tasks" and not is_admin():
+                # Windows leaves them out of the list without a word
+                ctx.problems.append("scheduled tasks that only an administrator can see: "
+                                    "run SpyScan as administrator to include them")
         return raw
 
     def parse(self, raw) -> list[Fact]:

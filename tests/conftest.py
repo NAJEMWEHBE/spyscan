@@ -18,3 +18,10 @@ def _no_live_dns_cache(monkeypatch):
     """Never read the real DNS client cache from a scan in a test."""
     from spyscan import service
     monkeypatch.setattr(service, "_live_dns", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _as_administrator(monkeypatch):
+    """The same answers whoever runs the tests. Tests of the limited case fake it."""
+    from spyscan.collectors import services_tasks
+    monkeypatch.setattr(services_tasks, "is_admin", lambda: True, raising=False)

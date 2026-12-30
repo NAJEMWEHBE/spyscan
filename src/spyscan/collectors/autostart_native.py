@@ -32,7 +32,7 @@ from __future__ import annotations
 import csv, io, os
 from spyscan import powershell
 from spyscan.facts import Fact, make_key
-from spyscan.collectors.base import Collector, ScanContext, exe_from_command, is_tempish
+from spyscan.collectors.base import NO_MORE_ITEMS, Collector, ScanContext, exe_from_command, is_tempish
 from spyscan.collectors.autoruns import autorunsc_available
 
 name = "autostart_native"
@@ -104,7 +104,9 @@ def _gather_run(problems: list[str] | None = None) -> list[tuple]:
                         try:
                             vname, vdata, _ = winreg.EnumValue(k, i)
                             i += 1
-                        except OSError:
+                        except OSError as e:
+                            if e.winerror != NO_MORE_ITEMS:
+                                problems.append(f"{_PARTS['run']} ({scope}\\{key_path}): {e}")
                             break
                         rows.append((scope, view, key_path, vname, str(vdata)))
                 finally:
@@ -165,20 +167,21 @@ def _lnk_targets(paths: list[str], problems: list[str] | None = None) -> dict[st
         return {}
     # The paths are attacker-named files: they go in as DATA, never as script text
     # (audit #1 -- see spyscan.powershell for why escaping is not enough).
-    out, finished = powershell.query(
+    out = powershell.run(
         "$sh = New-Object -ComObject WScript.Shell; "
         "@($data) | ForEach-Object { $s = $sh.CreateShortcut($_); "
         "[pscustomobject]@{Path=$_; Target=$s.TargetPath; Args=$s.Arguments} } | "
         "ConvertTo-Csv -NoTypeInformation", lnks)
-    if not finished and problems is not None:
-        problems.append(f"{_PARTS['startup']}: the programs behind {len(lnks)} "
-                        f"shortcut{'' if len(lnks) == 1 else 's'}")
     m: dict[str, tuple[str, str]] = {}
     for row in _reader(out):
         p = (row.get("Path") or "").strip()
         if p:
             m[p] = ((row.get("Target") or "").strip(),
                     (row.get("Args") or "").strip())
+    unknown = sum(1 for p in lnks if not m.get(p, ("",))[0])
+    if unknown and problems is not None:
+        problems.append(f"{_PARTS['startup']}: the program behind {unknown} "
+                        f"shortcut{'' if unknown == 1 else 's'}")
     return m
 
 

@@ -1,44 +1,52 @@
 from __future__ import annotations
 from spyscan.facts import Fact, make_key
-from spyscan.collectors.base import Collector, ScanContext
+from spyscan.collectors.base import NO_MORE_ITEMS, Collector, ScanContext
 
 name = "consentstore"
 _ATTACK = {"webcam": "T1125", "microphone": "T1123"}
 _NONPACKAGED = "NonPackaged"
 
 
-def _subkeys(winreg, key):
+def _subkeys(winreg, key, errors):
     i = 0
     while True:
         try:
             yield winreg.EnumKey(key, i)
             i += 1
-        except OSError:
+        except OSError as e:
+            if e.winerror != NO_MORE_ITEMS:
+                errors.append(e)
             return
 
 
-def gather() -> list[tuple]:                 # impure: walk registry
+def gather(problems: list[str] | None = None) -> list[tuple]:    # impure: walk registry
     import winreg
-    rows = []
+    rows, errors = [], []
     bases = [(winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")]
     root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
 
     def add(scope, cap, app_id):
         try:
             ak = winreg.OpenKey(hive, f"{root}\\{cap}\\{app_id}")
-        except OSError:
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            errors.append(e)
             return
         rows.append((scope, cap, app_id,
-                     _rd(winreg, ak, "LastUsedTimeStart"),
-                     _rd(winreg, ak, "LastUsedTimeStop")))
+                     _rd(winreg, ak, "LastUsedTimeStart", errors),
+                     _rd(winreg, ak, "LastUsedTimeStop", errors)))
 
     for hive, scope in bases:
         for cap in ("webcam", "microphone"):
             try:
                 k = winreg.OpenKey(hive, root + "\\" + cap)
-            except OSError:
+            except FileNotFoundError:
                 continue
-            for app in _subkeys(winreg, k):
+            except OSError as e:
+                errors.append(e)
+                continue
+            for app in _subkeys(winreg, k, errors):
                 if app == _NONPACKAGED:
                     # Container, not an app (ADR 0002 rule 2): its children are the
                     # classic Win32 apps ('#'-encoded exe paths) -- the population
@@ -46,19 +54,28 @@ def gather() -> list[tuple]:                 # impure: walk registry
                     # emit the container itself.
                     try:
                         nk = winreg.OpenKey(hive, f"{root}\\{cap}\\{app}")
-                    except OSError:
+                    except FileNotFoundError:
                         continue
-                    for child in _subkeys(winreg, nk):
+                    except OSError as e:
+                        errors.append(e)
+                        continue
+                    for child in _subkeys(winreg, nk, errors):
                         add(scope, cap, f"{app}\\{child}")
                 else:
                     add(scope, cap, app)
+    if errors and problems is not None:
+        problems.append(f"camera and microphone use: {len(errors)} registry "
+                        f"read{'' if len(errors) == 1 else 's'} failed ({errors[0]})")
     return rows
 
 
-def _rd(winreg, key, val):
+def _rd(winreg, key, val, errors):
     try:
         return winreg.QueryValueEx(key, val)[0]
-    except OSError:
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        errors.append(e)
         return None
 
 
@@ -91,11 +108,11 @@ def parse(rows: list[tuple]) -> list[Fact]:
 
 
 class ConsentStoreCollector(Collector):
-    """Webcam/mic ConsentStore usage (registry). No config -> ignores ctx."""
+    """Webcam/mic ConsentStore usage (registry). ctx only collects problems."""
     name = "consentstore"
 
     def gather(self, ctx: ScanContext) -> list[tuple]:
-        return gather()
+        return gather(ctx.problems)
 
     def parse(self, raw) -> list[Fact]:
         return parse(raw)

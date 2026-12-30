@@ -43,6 +43,8 @@ class _ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
     """Threaded WSGI server so a slow /api/scan request does not block the UI
     fetching /api/status etc. daemon_threads so it dies with the process."""
     daemon_threads = True
+    # http.server's default lets two programs share one port on Windows
+    allow_reuse_address = False
 
 
 def _free_port() -> int:
@@ -144,12 +146,20 @@ def _write_url_file(url: str) -> None:
         pass
 
 
+def _message_box(text: str) -> None:
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, text, "SpyScan", 0x10)
+
+
 def main(argv=None) -> int:
     """Entry point for `spyscan app`, `python -m spyscan.app`, spyscan-app."""
     try:
         url, httpd, _ = start_server()
     except PortTaken as e:
-        print(f"spyscan: {e}", file=sys.stderr)
+        if sys.stderr is None:               # the packaged app has no console
+            _message_box(str(e))
+        else:
+            print(f"spyscan: {e}", file=sys.stderr)
         return 1
     _write_url_file(url)
     _wait_until_up(url)

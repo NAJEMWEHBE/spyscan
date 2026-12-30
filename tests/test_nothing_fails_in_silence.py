@@ -237,3 +237,120 @@ def test_an_autorunsc_in_the_current_folder_is_not_picked_up(tmp_path, monkeypat
     assert Path(autoruns._resolve_autorunsc()).resolve() != (tmp_path / "autorunsc64.exe").resolve()
     monkeypatch.setenv("PATH", str(tmp_path))
     assert Path(autoruns._resolve_autorunsc()) == tmp_path / "autorunsc64.exe"
+
+
+# What the real MpCmdRun prints when it cannot scan (Defender off, file gone): it
+# ends with 2, the same code as for a threat, and the file was called infected.
+SCAN_FAILED = "CmdTool: Failed with hr = 0x80004005. Check C:\\x\\MpCmdRun.log for more information"
+
+
+@pytest.mark.parametrize("out,hit,scanned", [
+    (SCAN_FAILED, False, False),
+    ("Scan starting...\n" + SCAN_FAILED, False, False),
+    ("Threat : Trojan:Win32/Wacatac.B!ml\n" + SCAN_FAILED, True, True),
+    ("Scanning C:\\x\\a.exe found 1 threats.", True, True)])
+def test_a_defender_that_could_not_scan_accuses_nobody(monkeypatch, out, hit, scanned):
+    monkeypatch.setattr(defender.subprocess, "run",
+                        lambda a, **k: subprocess.CompletedProcess(a, 2, out, ""))
+    said = defender.scan_file("x")
+    assert (said["defender_hit"], said["scanned"]) == (hit, scanned)
+
+
+def _task_list(monkeypatch, admin):
+    monkeypatch.setattr(services_tasks, "is_admin", lambda: admin)
+    monkeypatch.setattr(services_tasks, "gather", lambda: {
+        "services": b"Name,PathName\r\n", "tasks": b"TaskName,Task To Run\r\n"})
+    monkeypatch.setattr(service, "COLLECTORS", [services_tasks.ServicesTasksCollector()])
+
+
+def test_tasks_only_an_administrator_can_see_are_named(pc, monkeypatch):
+    _task_list(monkeypatch, admin=True)
+    assert _first_look(pc) == ([], True)
+    _task_list(monkeypatch, admin=False)
+    gaps, clean = _first_look(pc)
+    assert len(gaps) == 1 and "administrator" in gaps[0] and not clean
+
+
+def test_a_shortcut_that_gave_no_program_is_named(pc, monkeypatch):
+    for n in ("good", "bad"):
+        (pc / "startup" / f"{n}.lnk").write_bytes(b"inert")
+    good = str(pc / "startup" / "good.lnk")
+
+    def one_answer(args, **kw):
+        end = args[-1].rsplit("'", 2)[1] if args[-1].endswith("'") else ""
+        rows = f'"Path","Target","Args"\r\n"{good}","C:\\a.exe",""\r\n' if "WScript" in args[-1] else ""
+        return subprocess.CompletedProcess(args, 0, (rows + end).encode(), b"")
+    monkeypatch.setattr(powershell.subprocess, "run", one_answer)
+    problems = []
+    rows = native._gather_startup(problems)
+    assert {r[2]: r[4] for r in rows} == {"good.lnk": "C:\\a.exe", "bad.lnk": ""}
+    assert len(problems) == 1 and "1 shortcut" in problems[0]
+
+
+@pytest.mark.parametrize("winerror,named", [(259, False), (5, True)])
+def test_a_registry_list_cut_short_is_named(monkeypatch, winerror, named):
+    import winreg
+    from spyscan.collectors import consentstore
+
+    def ends(*a):
+        raise OSError(0, "ends here", None, winerror)
+    monkeypatch.setattr(winreg, "EnumValue", ends)
+    monkeypatch.setattr(winreg, "EnumKey", ends)
+    for part in (native._gather_run, consentstore.gather):
+        problems = []
+        assert part(problems) == [] and bool(problems) is named, part
+
+
+def test_camera_use_that_may_not_be_read_is_named(pc, monkeypatch):
+    import winreg
+    from spyscan.collectors import consentstore
+
+    def denied(*a):
+        raise PermissionError(13, "Access is denied")
+    monkeypatch.setattr(winreg, "OpenKey", denied)
+    monkeypatch.setattr(service, "COLLECTORS", [consentstore.ConsentStoreCollector()])
+    gaps, clean = _first_look(pc)
+    assert len(gaps) == 1 and "camera and microphone" in gaps[0] and not clean
+
+
+def test_an_entry_that_names_no_file_is_counted(pc):
+    script = native._mk("WMI: root/subscription ActiveScriptEventConsumer", "x", "", "VBScript", "T1546.003")
+    gaps, clean = _first_look(pc, collect=lambda ctx: [script])
+    assert len(gaps) == 1 and "signature of 1 entry" in gaps[0] and not clean
+
+
+@pytest.mark.parametrize("row", [
+    b'{"collector": "p", "entity_key": ["k"], "kind": "process", "label": "x"}', b"\xff\xfe{"])
+def test_any_unreadable_baseline_row_is_a_damaged_baseline(pc, capsys, row):
+    service.run_baseline(pc, collect=lambda ctx: [Fact("p", "k", "process", "x", {})])
+    con = sqlite3.connect(pc / "baseline.db")
+    con.execute("UPDATE baseline SET fact_json = CAST(? AS TEXT)", (row,))
+    con.commit()
+    con.close()
+    assert cli.main(["scan"]) == 1
+    assert "baseline.db is damaged" in capsys.readouterr().err
+
+
+def test_two_apps_cannot_share_a_port(monkeypatch):
+    from spyscan.app import launch
+    _url, httpd, _t = launch.start_server(log=lambda *a: None)
+    try:
+        with pytest.raises(launch.PortTaken):
+            launch.start_server(httpd.server_port, log=lambda *a: None)[1].shutdown()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_the_packaged_app_shows_a_start_failure_in_a_box(monkeypatch):
+    # windowed build: there is no console to print to
+    from spyscan.app import launch
+    shown = []
+
+    def taken():
+        raise launch.PortTaken("port 1 is taken")
+    monkeypatch.setattr(launch, "start_server", taken)
+    monkeypatch.setattr(launch, "_message_box", shown.append)
+    monkeypatch.setattr(launch.sys, "stderr", None)
+    assert launch.main() == 1
+    assert shown == ["port 1 is taken"]
