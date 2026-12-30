@@ -160,7 +160,7 @@ class ServicesTasksCollector(Collector):
             elif key == "tasks" and not is_admin():
                 # Windows leaves them out of the list without a word
                 ctx.problems.append("scheduled tasks that only an administrator can see: "
-                                    "run SpyScan as administrator to include them")
+                                    "run SpyScan as administrator to include them, then set a new baseline")
         return raw
 
     def parse(self, raw) -> list[Fact]:

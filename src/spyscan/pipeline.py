@@ -99,12 +99,13 @@ def _is_enrich_candidate(finding: "Finding") -> bool:
     """Cheap-signal heuristic: is this fact worth the slow per-file signer call?
 
     A candidate is a process or persistence fact (autostart, service, task,
-    driver -- audit #5) that already looks suspicious from the cheap signals:
-    score >= 3, OR runs from temp, OR no resolvable parent, OR is a new fact
-    that has a real exe path.
+    driver -- audit #5) with an executable path and a cheap signal: score >= 3,
+    a temp path, a process with no resolvable parent, a new fact, or first look.
     """
     fact = finding.fact
     if fact.kind != "process" and fact.kind not in _PERSISTENCE_KINDS:
+        return False
+    if not _exe_path_for(fact):
         return False
     a = fact.attrs
     if finding.score >= 3:
@@ -113,9 +114,9 @@ def _is_enrich_candidate(finding: "Finding") -> bool:
         return True
     if fact.kind == "process" and no_resolvable_parent(fact):
         return True
-    if a.get("is_new") and _exe_path_for(fact):
+    if a.get("is_new"):
         return True
-    if a.get("first_look") and _exe_path_for(fact):
+    if a.get("first_look"):
         return True       # first look: every persistence image gets a signature check
     return False
 
@@ -249,9 +250,12 @@ def build_findings(baseline: list[Fact], current: list[Fact],
 
     # --- second pass: scoped + capped signature/Defender enrichment ---
     for fd in findings:
-        if (fd.fact.kind in _PERSISTENCE_KINDS and not _exe_path_for(fd.fact)
-                and (first_look or fd.fact.attrs.get("is_new"))):
-            fd.fact.attrs["signature_no_file"] = True      # names no file to check
+        fact = fd.fact
+        # Autoruns can give a determinate signature result without an image path.
+        if (fact.kind in _PERSISTENCE_KINDS and not _exe_path_for(fact)
+                and (first_look or fact.attrs.get("is_new"))
+                and not (fact.collector == "autoruns" and fact.attrs.get("verified") is not None)):
+            fact.attrs["signature_no_file"] = True      # names no file to check
     candidates = [fd for fd in findings if _is_enrich_candidate(fd)]
     if first_look:
         # ties: third-party images before Windows' own (nearly all Microsoft)
@@ -272,8 +276,6 @@ def build_findings(baseline: list[Fact], current: list[Fact],
     defender_used = defender_skipped = 0
     for fd in candidates:
         path = _exe_path_for(fd.fact)
-        if not path:
-            continue
         # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
         # Defender see the same file the signer does (audit #10)
         path = _signature.resolve_image(path) or path

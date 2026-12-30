@@ -14,7 +14,8 @@ _CLEAN_RE = re.compile(r"\bno threats\b|(?<![\d,.])\b0 threats\b", re.IGNORECASE
 
 # MpCmdRun -Scan exit codes: 0 = no threats, 2 = threats found OR the scan failed
 # (Defender off, file gone), which only the text tells apart.
-_FAILED_RE = re.compile(r"\bhr\s*=\s*0x[0-9a-f]+", re.IGNORECASE)
+_FAILED_RE = re.compile(r"^[ \t]*CmdTool: Failed with hr[ \t]*=[ \t]*0x[0-9a-f]+\b",
+                        re.IGNORECASE | re.MULTILINE)
 _EXIT_THREATS_FOUND = 2
 
 

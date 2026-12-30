@@ -256,6 +256,14 @@ def test_a_defender_that_could_not_scan_accuses_nobody(monkeypatch, out, hit, sc
     assert (said["defender_hit"], said["scanned"]) == (hit, scanned)
 
 
+def test_a_filename_containing_failure_text_is_not_a_defender_failure(monkeypatch):
+    path = r"C:\x\CmdTool Failed with hr = 0x80004005.exe"
+    out = f"Scan starting...\nScanning {path} found no threats.\n"
+    monkeypatch.setattr(defender.subprocess, "run",
+                        lambda a, **k: subprocess.CompletedProcess(a, 0, out, ""))
+    assert defender.scan_file(path) == {"defender_hit": False, "threat": "", "scanned": True}
+
+
 def _task_list(monkeypatch, admin):
     monkeypatch.setattr(services_tasks, "is_admin", lambda: admin)
     monkeypatch.setattr(services_tasks, "gather", lambda: {
@@ -268,7 +276,9 @@ def test_tasks_only_an_administrator_can_see_are_named(pc, monkeypatch):
     assert _first_look(pc) == ([], True)
     _task_list(monkeypatch, admin=False)
     gaps, clean = _first_look(pc)
-    assert len(gaps) == 1 and "administrator" in gaps[0] and not clean
+    assert gaps == ["scheduled tasks that only an administrator can see: "
+                    "run SpyScan as administrator to include them, then set a new baseline"]
+    assert not clean
 
 
 def test_a_shortcut_that_gave_no_program_is_named(pc, monkeypatch):
@@ -317,6 +327,80 @@ def test_an_entry_that_names_no_file_is_counted(pc):
     script = native._mk("WMI: root/subscription ActiveScriptEventConsumer", "x", "", "VBScript", "T1546.003")
     gaps, clean = _first_look(pc, collect=lambda ctx: [script])
     assert len(gaps) == 1 and "signature of 1 entry" in gaps[0] and not clean
+
+
+@pytest.mark.parametrize("signer,verified,score,clean", [
+    ("(Verified) Example Publisher", True, 2, True),
+    ("(Not verified) Example Publisher", False, 4, False),
+    ("", None, 2, False),
+])
+def test_a_pathless_autoruns_row_is_counted_only_if_signature_is_unknown(
+    pc, signer, verified, score, clean,
+):
+    rows = f"Entry Location,Entry,Image Path,Signer\r\nExample,Example entry,,{signer}\r\n"
+    facts = autoruns.parse(rows.encode())
+    assert len(facts) == 1
+    result = service.run_triage(pc, collect=lambda ctx: facts, log=lambda *a: None)
+    gaps = result["meta"].get("not_checked", [])
+    if verified is None:
+        assert len(gaps) == 1 and "signature of 1 entry" in gaps[0]
+    else:
+        assert gaps == []
+    finding, = result["findings"]
+    assert finding.fact.attrs["verified"] is verified
+    assert finding.score == score
+    assert any("unsigned / unverified binary" in reason for reason in finding.reasons) is (
+        verified is False
+    )
+    page = (pc / "runs" / "last_scan.html").read_text(encoding="utf-8")
+    assert ("likely clean" in page) is clean
+
+
+def test_pathless_negative_autoruns_rows_do_not_reach_the_first_look_limit(pc):
+    rows = "Entry Location,Entry,Image Path,Signer\r\n" + "".join(
+        f"Example,Entry {i},,(Not verified) Example Publisher\r\n" for i in range(151)
+    )
+    facts = autoruns.parse(rows.encode())
+    result = service.run_triage(pc, collect=lambda ctx: facts, log=lambda *a: None)
+    assert len(result["findings"]) == 151
+    assert all(finding.score == 4 for finding in result["findings"])
+    assert result["summary"]["unchecked"] == 0
+    assert result["meta"].get("not_checked", []) == []
+
+
+@pytest.mark.parametrize("first_look", [True, False], ids=["first-look", "with-baseline"])
+def test_pathless_autoruns_rows_leave_slots_for_file_checks(pc, monkeypatch, first_look):
+    if first_look:
+        run, limit, mode = service.run_triage, service.FIRST_LOOK_LIMIT, "a first look"
+    else:
+        anchor = Fact("processes", "anchor", "process", "anchor", {})
+        service.run_baseline(pc, collect=lambda ctx: [anchor], log=lambda *a: None)
+        run, limit, mode = service.run_scan, service.SCAN_LIMIT, "a scan"
+
+    paths = [str(pc / f"app{i}.exe") for i in range(limit + 1)]
+    for path in paths:
+        Path(path).touch()
+    rows = ("Entry Location,Entry,Image Path,Signer\r\n"
+            "Example,Known negative,,(Not verified) Example Publisher\r\n"
+            + "".join(f'Example,App {i},"{path}",\r\n' for i, path in enumerate(paths))
+            + "Example,Unknown signature,,\r\n")
+    facts = autoruns.parse(rows.encode())
+    checked = []
+
+    def signer(path):
+        checked.append(path)
+        return dict(VALID)
+
+    monkeypatch.setattr(signature, "authenticode", signer)
+    result = run(pc, collect=lambda ctx: facts, log=lambda *a: None)
+    assert checked == paths[:limit]
+    assert result["meta"]["not_checked"] == [
+        f"the signature of 1 entry ({mode} checks the {limit} most suspicious)",
+        "the signature of 1 entry (no file named or found, or a kind that carries none)",
+    ]
+    over_limit = [f.fact.attrs["entry"] for f in result["findings"]
+                  if f.fact.attrs.get("signature_over_limit")]
+    assert over_limit == [f"App {limit}"]
 
 
 @pytest.mark.parametrize("row", [
