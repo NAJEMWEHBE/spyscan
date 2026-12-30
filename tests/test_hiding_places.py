@@ -301,7 +301,11 @@ def test_a_longer_path_counts_in_a_run_key_too(tmp_path):
 
 
 @pytest.mark.parametrize("rest,bucket", [("-f x.ps1", "INFO"), ("-nop " * 500 + "-enc SQBFAFgA", "REVIEW"),
-                                         ("-f x.ps1 " + "-a b " * 600, "INFO")])
+                                         ("-f x.ps1 " + "-a b " * 600, "INFO"),
+                                         # cut inside a word, "-configurationname" must not read as "-c"
+                                         ("-nop " * 399 + "   -configurationname x -w hidden -f x.ps1", "REVIEW"),
+                                         ("-nop " * 399 + "  -configurationname x -w hidden -f x.ps1", "REVIEW"),
+                                         ("-nop " * 399 + " -configurationname x -w hidden -f x.ps1", "REVIEW")])
 def test_padding_does_not_hide_a_switch(rest, bucket):
     assert _judge(f"{PS} {rest}", task=True, first_look=True).bucket == bucket
 
@@ -314,6 +318,34 @@ def test_too_many_words_to_try_are_not_called_good(tmp_path):
         found, = build_findings([], run, IOCMatcher([], []), signer=_only_signed(tmp_path / "a.exe"),
                                 allowlist=Allowlist(), log=lambda *a: None, first_look=True)
         assert (found.fact.attrs["signed"] is True) == good
+
+
+def test_a_file_named_like_the_whole_command_does_not_vouch(tmp_path):
+    (tmp_path / "a.exe").write_bytes(b"x")
+    command = str(tmp_path / "a.exe") + " d" * 70
+    Path(command).write_bytes(b"signed")
+    run = native._parse_run([("HKCU", "native", "Run", "v", command)])
+    found, = build_findings([], run, IOCMatcher([], []), signer=lambda p: MS if os.path.isfile(p) else {
+        "signed": None, "status": "error"}, allowlist=Allowlist(), log=lambda *a: None, first_look=True)
+    assert not found.fact.attrs.get("allowlisted")
+
+
+def test_a_path_longer_than_windows_allows_is_not_looked_up(monkeypatch):
+    monkeypatch.setenv("SPYSCAN_X", "x" * 30_000)
+    monkeypatch.setattr(signature.os.path, "isfile", lambda p: len(p) > 32_767 and pytest.fail("looked up"))
+    assert signature.files_named("C:\\" + "%SPYSCAN_X%" * 2 + "\\a.exe") == []
+
+
+def test_defender_answers_for_the_very_file_it_was_given(tmp_path):
+    clean, bad = tmp_path / "kit.exe", tmp_path / "\u212ait.exe"       # the Kelvin sign: lower() makes it a k
+    rows = ""
+    for n, f in enumerate((clean, bad)):
+        f.write_bytes(b"x")
+        rows += f'\\T{n},"{f}"\r\n'
+    found = build_findings([], services_tasks._parse_tasks(f"TaskName,Task To Run\r\n{rows}".encode()),
+                           IOCMatcher([], []), signer=lambda p: MS, allowlist=Allowlist(), log=lambda *a: None,
+                           defender=lambda p: {"defender_hit": p == str(bad), "threat": "X", "scanned": True})
+    assert [f.fact.attrs["defender_hit"] for f in sorted(found, key=lambda f: f.fact.label)] == [False, True]
 
 
 @pytest.mark.parametrize("word", ["d", "d\\", "a.exe", "powershell", "x\\cmd", "-w", '"', "%X%", "a.exe,", ".exe/c", "/c@pwsh -e:x"])

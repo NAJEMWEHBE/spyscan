@@ -37,6 +37,9 @@ def parse_status(line: str) -> dict:
             "signer": signer, "trusted_ms": trusted_ms}
 
 
+_LONGEST_PATH = 32767                 # of any file Windows can open
+
+
 def resolve_image(path: str) -> str:
     """The first of ``files_named``, or '' if none is found."""
     return next(iter(files_named(path)), "")
@@ -57,7 +60,7 @@ def files_named(path: str) -> list[str]:
         # a folder really named %NAME%. If the other file exists too, which one runs
         # depends on who starts it
         return [given] + [p] * os.path.isfile(p)
-    if not p:
+    if not p or len(p) > _LONGEST_PATH:
         return []
     if ntpath.dirname(p):
         return [p] * os.path.isfile(p)

@@ -122,7 +122,7 @@ def _files_for(f: Fact) -> list[str]:
         for m in itertools.islice(ends, _MAX_NAME_ENDS):       # each place a name can end
             files += _signature.files_named(command[:m.start()])
         if next(ends, None):
-            files.append(command)            # too many to try: no such file, so unclear
+            files.append(command + "|")      # too many to try: no file can be named so, so unclear
     return list(dict.fromkeys(files)) or [path]
 
 
@@ -152,12 +152,12 @@ def _defender_says(files: list[str], defender, answers: dict[str, dict]) -> dict
     ``answers`` keeps what it said, so a file many entries run is scanned once."""
     said = {"defender_hit": False, "threat": "", "scanned": len(files) <= _MAX_FILES}
     for p in files[:_MAX_FILES]:
-        if p.lower() not in answers:
+        if p not in answers:
             try:
-                answers[p.lower()] = defender(p)
+                answers[p] = defender(p)
             except Exception:
-                answers[p.lower()] = {"scanned": False}
-        dv = answers[p.lower()]
+                answers[p] = {"scanned": False}
+        dv = answers[p]
         if dv.get("defender_hit"):
             return dv
         said["scanned"] &= dv.get("scanned") is not False
@@ -206,7 +206,10 @@ def _hides_its_script(switches: str) -> bool:
     """Whether PowerShell is told to hide its window or run an encoded script. It takes
     any short form of a switch, after a / or any dash; what follows the script's name
     is the script's own. Nobody needs thousands of letters of switches: that is hiding too."""
+    cut = len(switches) > _MAX_SWITCHES
     words = switches[:_MAX_SWITCHES].split()
+    if cut:
+        words = words[:-1]                                # it may be half a word
     for i, word in enumerate(words):
         if word[0] not in "-/\u2013\u2014\u2015":
             if i and words[i - 1][0] in "-/\u2013\u2014\u2015":
@@ -223,7 +226,7 @@ def _hides_its_script(switches: str) -> bool:
                 return True
         if "file".startswith(switch) or "command".startswith(switch):
             return False
-    return len(switches) > _MAX_SWITCHES
+    return cut
 
 
 def _script_payload(a: dict) -> bool:
@@ -436,7 +439,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # since each scan is ~2 min. Candidates are score-desc, so the cap keeps the
         # most-suspicious first.
         if defender is not None:
-            new = any(p.lower() not in defender_answers for p in files[:_MAX_FILES])
+            new = any(p not in defender_answers for p in files[:_MAX_FILES])
             if defender_used < defender_max or not new:
                 dv = _defender_says(files, defender, defender_answers)
                 for k in _DEFENDER_ATTRS:
