@@ -155,7 +155,8 @@ def _file_id(path: str):
         s = os.stat(path)
     except (OSError, ValueError):
         return path
-    return (s.st_dev, s.st_ino) if s.st_ino else path       # some network drives give no id
+    stream = os.path.basename(path).partition(":")[2]         # a.exe:b.exe is not a.exe, but has its id
+    return (s.st_dev, s.st_ino, stream) if s.st_ino else path       # some network drives give no id
 
 
 def _defender_says(files: list[str], defender, answers: dict) -> dict:

@@ -352,6 +352,25 @@ def test_one_file_spelled_two_ways_is_one_scan(tmp_path):
     assert len(asked) == 1 and all(f.fact.attrs["defender_hit"] for f in found)
 
 
+@windows
+def test_a_program_hidden_in_a_files_stream_is_scanned_itself(tmp_path):
+    host = tmp_path / "a.exe"
+    host.write_bytes(b"x")
+    hidden = f"{host}:b.exe"
+    with open(hidden, "wb") as f:
+        f.write(b"x")
+    run = native._parse_run([("HKCU", "native", "Run", "a", str(host)), ("HKCU", "native", "Run", "b", hidden)])
+    asked = []
+
+    def defender(p):
+        asked.append(p)
+        return {"defender_hit": p == hidden, "threat": "X", "scanned": True}
+    found = build_findings([], run, IOCMatcher([], []), signer=lambda p: MS, allowlist=Allowlist(),
+                           log=lambda *a: None, defender=defender)
+    assert sorted(asked) == [str(host), hidden]
+    assert {f.fact.attrs["entry"]: f.fact.attrs["defender_hit"] for f in found} == {"a": False, "b": True}
+
+
 def test_files_without_an_id_are_told_apart_by_name(tmp_path, monkeypatch):
     # some network drives give every file the id 0
     monkeypatch.setattr(pipeline.os, "stat", lambda p: SimpleNamespace(st_dev=1, st_ino=0))
