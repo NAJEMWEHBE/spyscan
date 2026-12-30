@@ -331,12 +331,17 @@ async function doBaseline() {
   const old = baselineBtn.textContent;
   baselineBtn.textContent = "Saving baseline...";
   try {
-    const failed = failureMessage(await postJSON("/api/baseline"),
-                                  "Could not save the baseline", "the baseline was saved");
+    const res = await postJSON("/api/baseline");
+    const failed = failureMessage(res, "Could not save the baseline", "the baseline was saved");
+    const gaps = (res.data && res.data.not_checked) || [];
     baselineBtn.textContent = old;
     baselineBtn.disabled = false;
     await refreshStatus();
     if (failed) $("baselineStatus").textContent = failed;
+    else if (gaps.length) {
+      $("baselineStatus").textContent = "Baseline saved, but parts are missing from it. Not checked: " +
+        gaps.join("; ") + ". Set it again when they work.";
+    }
   } catch (e) {
     baselineBtn.textContent = old;
     baselineBtn.disabled = false;

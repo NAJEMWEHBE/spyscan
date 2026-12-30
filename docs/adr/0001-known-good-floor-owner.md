@@ -26,7 +26,7 @@ and the Microsoft floor is un-inspectable. This is the exact ownerless-policy sm
 `trusted_ms` and the `verified AND microsoft` clause are **not** redundant across collectors:
 
 - Authenticode-enriched facts (process/autostart, second pass) get `trusted_ms`
-  (`enrich/signature.py`: `trusted_ms = signed AND "microsoft" in signer`).
+  (`enrich/signature.py`: `trusted_ms = signed AND the signer is exactly one of Microsoft's own names`).
 - **autoruns** facts set `verified` + `signer` at collection time but never `trusted_ms`/`signed`,
   so they floor **only** via the second clause.
 
@@ -43,7 +43,8 @@ keeps exactly one known-good branch (`if not known_bad and allowlisted: return I
 longer knows the word "Microsoft".
 
 - `Allowlist.matches()` gains a built-in clause that returns
-  `(True, "allowlisted: Microsoft-signed")` when `trusted_ms OR (verified AND microsoft-in-signer)`.
+  `(True, "allowlisted: Microsoft-signed")` when `trusted_ms OR (verified AND the signer is
+  exactly one of Microsoft's own names)`, and the entry does not run a foreign payload.
 - The built-in is **unconditional** — active even for an empty/missing allowlist file — so it
   preserves today's unconditional floor (the missing-file fallback must not lose it).
 - The built-in is **enumerable** (`Allowlist.builtin_rules()`), so `spyscan allowlist` and the

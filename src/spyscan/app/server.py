@@ -147,8 +147,9 @@ def create_app(root: Path | None = None, db: Path | None = None,
 
     @app.post("/api/baseline")
     def api_baseline():
-        n = service.run_baseline(root, db)
-        return jsonify({"ok": True, "count": n})
+        gaps: list[str] = []
+        n = service.run_baseline(root, db, gaps=gaps)
+        return jsonify({"ok": True, "count": n, **({"not_checked": gaps} if gaps else {})})
 
     @app.post("/api/scan")
     def api_scan():

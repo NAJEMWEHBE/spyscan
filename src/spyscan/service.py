@@ -58,7 +58,9 @@ def storage_error(err: Exception, root: Path | None = None) -> str:
     if isinstance(err, sqlite3.DatabaseError) and not isinstance(err, sqlite3.OperationalError):
         return (f"baseline.db is damaged ({err}). Delete {folder / 'baseline.db'} and set a "
                 "new baseline on a machine you trust.")
-    if isinstance(err, sqlite3.OperationalError) and "locked" in str(err):
+    if isinstance(err, sqlite3.OperationalError) and "full" in str(err):
+        advice = " Free some space on that disk, then try again."
+    elif isinstance(err, sqlite3.OperationalError) and "locked" in str(err):
         advice = " Close the other program that is using it, then try again."
     elif isinstance(err, (PermissionError, sqlite3.OperationalError)):
         advice = (" Close any program that is using it, or run it from a folder you can write to, "
@@ -162,8 +164,9 @@ def collect_all(ctx: ScanContext, log=print) -> list:
 
 
 def run_baseline(root: Path | None = None, db: Path | None = None, *,
-                 collect=None, log=print) -> int:
-    """Capture a trusted-machine baseline. Returns the saved fact count."""
+                 collect=None, log=print, gaps: list[str] | None = None) -> int:
+    """Capture a trusted-machine baseline. Returns the saved fact count; parts that
+    could not be read are logged and added to ``gaps``."""
     root = _root(root)
     db = Path(db) if db is not None else root / "baseline.db"
     store = BaselineStore(db)
@@ -171,6 +174,10 @@ def run_baseline(root: Path | None = None, db: Path | None = None, *,
     facts = collect(ctx) if collect is not None else collect_all(ctx, log=log)
     store.save_baseline(facts)
     log(f"baseline saved: {len(facts)} facts -> {db}")
+    for gap in ctx.problems:
+        log(f"  WARNING: not checked: {gap}")
+    if gaps is not None:
+        gaps += ctx.problems
     return len(facts)
 
 
@@ -228,7 +235,7 @@ def run_scan(root: Path | None = None, db: Path | None = None, *,
     current, gaps, kw = _scan_inputs(root, collect, log, enable_defender, ind,
                                      allowlist_file, dns)
     findings = build_findings(base, current, max_enrich=SCAN_LIMIT, **kw)
-    return _write_reports(root, findings, _with_limit(gaps, findings, "a scan", SCAN_LIMIT))
+    return _write_reports(root, findings, _with_entry_gaps(gaps, findings, "a scan", SCAN_LIMIT))
 
 
 def _scan_inputs(root, collect, log, enable_defender, ind, allowlist_file, dns):
@@ -248,24 +255,32 @@ def _scan_inputs(root, collect, log, enable_defender, ind, allowlist_file, dns):
     # of the most-suspicious files it actually scans (defender_max).
     # The DNS cache maps remote IPs back to names for the domain IOC list (#13).
     cache = dns() if dns is not None else _live_dns()
+    if getattr(cache, "failed", False):
+        ctx.problems.append("names looked up lately (the DNS cache): Windows gave no list")
     gaps = {"not_checked": list(ctx.problems)} if ctx.problems else {}
     return current, gaps, {"ioc": ioc, "allowlist": allowlist, "log": log, "dns": cache,
-                           "defender": _defender.scan_file if enable_defender else None}
+                           "defender": _defender.scan_file if enable_defender else None,
+                           "defender_max": DEFENDER_LIMIT}
 
 
 # Signature checks per run, most suspicious first: each one starts a PowerShell.
 SCAN_LIMIT = 50
 FIRST_LOOK_LIMIT = 150
+DEFENDER_LIMIT = 10            # files a run hands to Defender: each takes minutes
 
 
-def _with_limit(gaps: dict, findings: list[Finding], run: str, limit: int) -> dict:
-    """``gaps`` plus how many entries the signature limit left out, if any."""
-    n = sum(1 for f in findings if f.fact.attrs.get("signature_over_limit"))
-    if not n:
-        return gaps
-    said = (f"the signature{'' if n == 1 else 's'} of {n} entr{'y' if n == 1 else 'ies'} "
-            f"({run} checks the {limit} most suspicious)")
-    return {**gaps, "not_checked": [*gaps.get("not_checked", []), said]}
+def _with_entry_gaps(gaps: dict, findings: list[Finding], run: str, limit: int) -> dict:
+    """``gaps`` plus how many entries were left out of a check, and why, if any."""
+    said = []
+    for mark, check, why in (
+            ("signature_over_limit", "signature", f"{run} checks the {limit} most suspicious"),
+            ("signature_no_file", "signature", "no file found there, or a kind that carries none"),
+            ("defender_over_limit", "Defender scan", f"{run} scans the {DEFENDER_LIMIT} most suspicious"),
+            ("defender_unanswered", "Defender scan", "it gave no answer")):
+        n = sum(1 for f in findings if f.fact.attrs.get(mark))
+        if n:
+            said.append(f"the {check}{'' if n == 1 else 's'} of {n} entr{'y' if n == 1 else 'ies'} ({why})")
+    return {**gaps, "not_checked": [*gaps.get("not_checked", []), *said]} if said else gaps
 
 
 FIRST_LOOK_MODE = "first look (no baseline)"
@@ -284,7 +299,7 @@ def run_triage(root: Path | None = None, *, collect=None, log=print,
                                      allowlist_file, dns)
     # every persistence image is a signature candidate here, so the cap is higher
     findings = build_findings([], current, max_enrich=FIRST_LOOK_LIMIT, first_look=True, **kw)
-    return _write_reports(root, findings, {"mode": FIRST_LOOK_MODE, **_with_limit(
+    return _write_reports(root, findings, {"mode": FIRST_LOOK_MODE, **_with_entry_gaps(
         gaps, findings, "a first look", FIRST_LOOK_LIMIT)})
 
 

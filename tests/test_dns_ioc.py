@@ -104,7 +104,7 @@ def test_gather_reads_the_cache_through_the_powershell_adapter(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     cache = dnscache.gather()
-    assert calls and calls[0][0] == "powershell" and "Get-DnsClientCache" in calls[0][-1]
+    assert calls and calls[0][0].endswith("powershell.exe") and "Get-DnsClientCache" in calls[0][-1]
     assert "203.0.113.7" in cache.by_ip
 
 
@@ -113,7 +113,7 @@ def test_gather_failure_is_an_empty_cache(monkeypatch):
         raise OSError("no powershell")
 
     monkeypatch.setattr(subprocess, "run", boom)
-    assert dnscache.gather() == dnscache.DnsCache()
+    assert dnscache.gather() == dnscache.DnsCache(failed=True)
 
 
 def _ind(tmp_path):

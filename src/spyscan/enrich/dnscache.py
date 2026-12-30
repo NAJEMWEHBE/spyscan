@@ -6,24 +6,26 @@ never match them. The cache maps an IP back to every name in its lookup chain
 show a lookup of a listed domain even when no connection is open any more.
 
 ``parse`` is pure; ``gather`` reads the live cache through the data-safe
-PowerShell adapter and returns an empty cache on any failure.
+PowerShell adapter; ``failed`` says it could not, which is not an empty cache.
 """
 from __future__ import annotations
 import csv
 import io
 import ipaddress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from spyscan import powershell
 
 # Constant text: no data is interpolated into it.
-SCRIPT = "Get-DnsClientCache | Select-Object Entry,Name,Data | ConvertTo-Csv -NoTypeInformation"
+SCRIPT = ("Get-DnsClientCache -ErrorAction Stop | Select-Object Entry,Name,Data | "
+          "ConvertTo-Csv -NoTypeInformation")
 
 
 @dataclass(frozen=True)
 class DnsCache:
     by_ip: dict[str, frozenset[str]] = field(default_factory=dict)
     names: frozenset[str] = frozenset()
+    failed: bool = False
 
 
 def _ip(text: str) -> str | None:
@@ -55,6 +57,7 @@ def parse(raw: bytes) -> DnsCache:
 
 def gather() -> DnsCache:                    # impure edge
     try:
-        return parse(powershell.run(SCRIPT, timeout=30))
+        raw, finished = powershell.query(SCRIPT, timeout=30)
+        return replace(parse(raw), failed=not finished)
     except Exception:
-        return DnsCache()
+        return DnsCache(failed=True)

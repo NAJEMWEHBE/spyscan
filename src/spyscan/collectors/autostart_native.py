@@ -78,9 +78,10 @@ _exe_from_command = exe_from_command
 
 # --------------------------------------------------------------------------- gather (impure)
 
-def _gather_run() -> list[tuple]:
+def _gather_run(problems: list[str] | None = None) -> list[tuple]:
     """(scope, view, key_path, value_name, value_data) for every Run-key value."""
     import winreg
+    problems = [] if problems is None else problems
     rows: list[tuple] = []
     hives = ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU"))
     # 32-bit (WOW64) view only where the hive is actually redirected -- see _VIEWS_BY_SCOPE.
@@ -92,7 +93,10 @@ def _gather_run() -> list[tuple]:
                 access = access_for[view]
                 try:
                     k = winreg.OpenKey(hive, key_path, 0, access)
-                except OSError:
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    problems.append(f"{_PARTS['run']} ({scope}\\{key_path}): {e}")
                     continue
                 try:
                     i = 0
@@ -108,20 +112,27 @@ def _gather_run() -> list[tuple]:
     return rows
 
 
-def _gather_winlogon() -> list[tuple]:
+def _gather_winlogon(problems: list[str] | None = None) -> list[tuple]:
     """(scope, value_name, value_data) for Winlogon Shell/Userinit, HKLM + HKCU."""
     import winreg
+    problems = [] if problems is None else problems
     rows: list[tuple] = []
     for hive, scope in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
         try:
             k = winreg.OpenKey(hive, _WINLOGON_KEY, 0, winreg.KEY_READ)
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            problems.append(f"{_PARTS['winlogon']} ({scope}): {e}")
             continue
         try:
             for val in _WINLOGON_VALUES:
                 try:
                     data, _ = winreg.QueryValueEx(k, val)
-                except OSError:
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    problems.append(f"{_PARTS['winlogon']} ({scope} {val}): {e}")
                     continue
                 rows.append((scope, val, str(data)))
         finally:
@@ -142,23 +153,26 @@ def _startup_dirs() -> list[tuple]:
     return dirs
 
 
-def _lnk_targets(paths: list[str]) -> dict[str, tuple[str, str]]:
+def _lnk_targets(paths: list[str], problems: list[str] | None = None) -> dict[str, tuple[str, str]]:
     """fullpath -> (target, arguments) for the .lnk files among ``paths``.
 
     Resolved in one WScript.Shell PowerShell call (no per-file process spawn).
-    Empty dict on any failure -- facts then fall back to the .lnk path itself,
-    which degrades to a missing signal, never a false one.
+    On a failure the facts fall back to the .lnk path itself, which degrades to
+    a missing signal, never a false one, and ``problems`` says so.
     """
     lnks = [p for p in paths if p.lower().endswith(".lnk")]
     if not lnks:
         return {}
     # The paths are attacker-named files: they go in as DATA, never as script text
     # (audit #1 -- see spyscan.powershell for why escaping is not enough).
-    out = _ps_csv(
+    out, finished = powershell.query(
         "$sh = New-Object -ComObject WScript.Shell; "
         "@($data) | ForEach-Object { $s = $sh.CreateShortcut($_); "
         "[pscustomobject]@{Path=$_; Target=$s.TargetPath; Args=$s.Arguments} } | "
-        "ConvertTo-Csv -NoTypeInformation", data=lnks)
+        "ConvertTo-Csv -NoTypeInformation", lnks)
+    if not finished and problems is not None:
+        problems.append(f"{_PARTS['startup']}: the programs behind {len(lnks)} "
+                        f"shortcut{'' if len(lnks) == 1 else 's'}")
     m: dict[str, tuple[str, str]] = {}
     for row in _reader(out):
         p = (row.get("Path") or "").strip()
@@ -168,7 +182,7 @@ def _lnk_targets(paths: list[str]) -> dict[str, tuple[str, str]]:
     return m
 
 
-def _gather_startup() -> list[tuple]:
+def _gather_startup(problems: list[str] | None = None) -> list[tuple]:
     """(scope, folder, filename, fullpath, target, target_args) per Startup entry.
 
     ``target`` is the resolved .lnk target ('' for non-lnk files or a failed
@@ -178,37 +192,43 @@ def _gather_startup() -> list[tuple]:
     for scope, folder in _startup_dirs():
         try:
             names = os.listdir(folder)
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if problems is not None:
+                problems.append(f"{_PARTS['startup']} ({scope}): {e}")
             continue
         for fn in names:
             if fn.lower() == "desktop.ini":
                 continue
             entries.append((scope, folder, fn, os.path.join(folder, fn)))
-    targets = _lnk_targets([e[3] for e in entries])
+    targets = _lnk_targets([e[3] for e in entries], problems)
     return [(scope, folder, fn, fp, *targets.get(fp, ("", "")))
             for scope, folder, fn, fp in entries]
 
 
-def _ps_csv(ps_expr: str, data=None) -> bytes:
-    """Run a constant PowerShell pipeline ending in ConvertTo-Csv; ``data`` reaches it
-    as ``$data`` (JSON on stdin). Bytes, empty on any failure."""
-    return powershell.run(ps_expr, data)
-
-
-def _gather_wmi() -> dict:
+def _gather_wmi(problems: list[str] | None = None) -> dict:
     """WMI permanent event consumers (root/subscription). Fileless persistence."""
-    cmdline = _ps_csv(
+    cmdline, got_cmdline = powershell.query(
         "Get-CimInstance -Namespace root/subscription -ClassName CommandLineEventConsumer "
-        "-ErrorAction SilentlyContinue | "
+        "-ErrorAction Stop | "
         "Select-Object Name,ExecutablePath,CommandLineTemplate | ConvertTo-Csv -NoTypeInformation")
-    script = _ps_csv(
+    script, got_script = powershell.query(
         "Get-CimInstance -Namespace root/subscription -ClassName ActiveScriptEventConsumer "
-        "-ErrorAction SilentlyContinue | "
+        "-ErrorAction Stop | "
         "Select-Object Name,ScriptingEngine,ScriptFileName | ConvertTo-Csv -NoTypeInformation")
+    if not (got_cmdline and got_script) and problems is not None:
+        problems.append(f"{_PARTS['wmi']}: Windows gave no answer")
     return {"cmdline": cmdline, "script": script}
 
 
-def gather() -> dict:                            # impure edge (integration-tested)
+# What the user calls each part, when it could not be checked.
+_PARTS = {"run": "autostart entries in the registry", "winlogon": "Windows sign-in programs",
+          "startup": "Startup folders", "wmi": "WMI event programs"}
+
+
+def gather(problems: list[str] | None = None) -> dict:    # impure edge (integration-tested)
+    problems = [] if problems is None else problems
     # Step aside when a user-provided autorunsc is available: the `autoruns` collector
     # then runs the fuller `-a *` sweep and would double-report these same
     # autostarts. Native is the fallback for the (default) no-autorunsc build.
@@ -218,8 +238,9 @@ def gather() -> dict:                            # impure edge (integration-test
     for key, fn in (("run", _gather_run), ("winlogon", _gather_winlogon),
                     ("startup", _gather_startup), ("wmi", _gather_wmi)):
         try:
-            out[key] = fn()
-        except Exception:
+            out[key] = fn(problems)
+        except Exception as e:
+            problems.append(f"{_PARTS[key]}: {e}")
             out[key] = [] if key != "wmi" else {}
     return out
 
@@ -336,12 +357,12 @@ class AutostartNativeCollector(Collector):
     """Native autostart (registry Run keys, Startup folders, Winlogon, WMI subs).
 
     The shipped default in place of the non-redistributable Sysinternals autorunsc;
-    steps aside when a user-installed autorunsc is present. No config -> ignores ctx.
+    steps aside when a user-installed autorunsc is present. ctx only collects problems.
     """
     name = "autostart_native"
 
     def gather(self, ctx: ScanContext) -> dict:
-        return gather()
+        return gather(ctx.problems)
 
     def parse(self, raw) -> list[Fact]:
         return parse(raw)

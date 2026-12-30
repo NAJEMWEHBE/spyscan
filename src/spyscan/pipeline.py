@@ -286,8 +286,10 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                 for k in _SIGNER_ATTRS:
                     if k in sig:
                         a[k] = sig[k]
+            elif "signed" in sig and a.get("verified") is None and not a.get("signature_unanswered"):
+                a["signature_no_file"] = True    # nothing there to check, or no such file type
         except Exception:
-            pass  # treat as unknown -- never crash the scan
+            a["signature_unanswered"] = True      # unknown -- never crash the scan
         # hash enrichment: compute the file's sha256 so a user sha256/md5 allowlist
         # rule can match process/driver/service facts too (autoruns already ships a
         # hash from autorunsc). GATED on the allowlist actually having hash rules, so
@@ -309,11 +311,14 @@ def build_findings(baseline: list[Fact], current: list[Fact],
                     for k in _DEFENDER_ATTRS:
                         if k in dv:
                             a[k] = dv[k]
+                    if dv.get("scanned") is False:
+                        a["defender_unanswered"] = True
                 except Exception:
-                    pass
+                    a["defender_unanswered"] = True
                 defender_used += 1
             else:
                 defender_skipped += 1
+                a["defender_over_limit"] = True
         # re-apply the allowlist: enrichment may have resolved a signer/sha that
         # now matches a signer/hash rule (path_globs already matched in pass 1).
         _apply_allowlist(a, fd.fact.entity_key, allowlist, fd.fact.observed)

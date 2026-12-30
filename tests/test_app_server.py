@@ -50,7 +50,7 @@ def test_status_shape_no_baseline(client, tmp_path):
 
 def test_status_reports_baseline(tmp_path, monkeypatch):
     monkeypatch.setattr(server.service, "run_baseline",
-                        lambda root, db: 3)
+                        lambda root, db, **kw: 3)
     # seed a real baseline so _baseline_count reads it
     from spyscan.store import BaselineStore
     BaselineStore(tmp_path / "b.db").save_baseline(
@@ -65,7 +65,7 @@ def test_status_reports_baseline(tmp_path, monkeypatch):
 
 def test_baseline_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(server.service, "run_baseline",
-                        lambda root, db: 7)
+                        lambda root, db, **kw: 7)
     app = server.create_app(root=tmp_path, db=tmp_path / "b.db")
     r = _client(app).post("/api/baseline", json={})
     assert r.status_code == 200

@@ -42,7 +42,8 @@ def scan_file(path: str) -> dict:                # impure edge (best-effort)
     quarantine the file, which destroys the evidence a survivor may need and can
     tip off whoever planted it (audit #14). spyscan only ever looks.
 
-    Best-effort: returns no-hit on any error.
+    Never raises: an error is no hit, with ``scanned`` False so it is not read
+    as a clean answer.
     """
     mpcmd = r"C:\Program Files\Windows Defender\MpCmdRun.exe"
     try:
@@ -50,6 +51,7 @@ def scan_file(path: str) -> dict:                # impure edge (best-effort)
                               "-DisableRemediation"],
                              capture_output=True, text=True, timeout=120,
                              creationflags=NO_WINDOW)
-        return parse_status(out.stdout.strip(), out.returncode)
+        said = parse_status(out.stdout.strip(), out.returncode)
+        return {**said, "scanned": said["defender_hit"] or out.returncode in (0, _EXIT_THREATS_FOUND)}
     except Exception:
-        return {"defender_hit": False, "threat": ""}
+        return {"defender_hit": False, "threat": "", "scanned": False}

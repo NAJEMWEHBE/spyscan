@@ -1,5 +1,5 @@
 from __future__ import annotations
-import csv, io, shutil, subprocess
+import csv, io, os, subprocess
 from pathlib import Path
 from spyscan.facts import Fact, make_key
 from spyscan.proc import NO_WINDOW
@@ -39,10 +39,12 @@ def _resolve_autorunsc() -> Path:
     ``autorunsc64.exe`` so ``gather`` degrades gracefully rather than crashing.
     """
     candidates: list[Path] = []
-    for exe in ("autorunsc64", "autorunsc"):
-        found = shutil.which(exe)
-        if found:
-            candidates.append(Path(found))
+    # not shutil.which: on Windows it looks in the current folder first, where a
+    # planted copy would run with the scanner's rights
+    on_path = [Path(d) for d in os.environ.get("PATH", "").split(os.pathsep)
+               if os.path.isabs(d)]
+    for exe in ("autorunsc64.exe", "autorunsc.exe"):
+        candidates += [d / exe for d in on_path]
     if is_frozen():
         candidates.append(app_base() / "tools" / "autorunsc64.exe")    # user-dropped next to exe
     for d in _STD_DIRS:
@@ -194,11 +196,15 @@ def parse(raw: bytes) -> list[Fact]:         # PURE
 
 
 class AutorunsCollector(Collector):
-    """Autostart entries (Sysinternals autorunsc). No config -> ignores ctx."""
+    """Autostart entries (Sysinternals autorunsc). ctx only collects problems."""
     name = "autoruns"
 
     def gather(self, ctx: ScanContext) -> bytes:
-        return gather()
+        raw = gather()
+        if "Entry Location" not in _decode(raw):
+            # autostart_native stepped aside for it, so nothing else covers these
+            ctx.problems.append("autostart entries: autorunsc gave no list")
+        return raw
 
     def parse(self, raw) -> list[Fact]:
         return parse(raw)

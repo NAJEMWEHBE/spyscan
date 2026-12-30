@@ -170,11 +170,11 @@ def _wevtutil_runner(paths, since) -> str:
     hash/mtime/size detection. Never raises out of here.
     """
     import subprocess
-    from spyscan.proc import NO_WINDOW
+    from spyscan.proc import NO_WINDOW, system_tool
     # XPath: object-access events; we over-fetch then filter by path in the parser
     # (keeping the query simple + robust across locales). /e:Events wraps output.
     query = f"*[System[(EventID={EVENT_ID})]]"
-    cmd = ["wevtutil", "qe", "Security", "/q:" + query,
+    cmd = [system_tool("wevtutil.exe"), "qe", "Security", "/q:" + query,
            "/f:RenderedXml", "/c:1000", "/rd:true", "/e:Events"]
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=20,

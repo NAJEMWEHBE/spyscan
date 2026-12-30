@@ -22,6 +22,10 @@ from spyscan.app.server import create_app
 HOST = "127.0.0.1"
 
 
+class PortTaken(Exception):
+    """The local server could not start on its port."""
+
+
 def _env_port() -> int | None:
     """Honor SPYSCAN_PORT for a fixed bind (testing the frozen build). Invalid /
     unset -> None, so the normal free-port path runs."""
@@ -63,7 +67,11 @@ def start_server(port: int | None = None, log=print) -> tuple[str, "WSGIServer",
     port = port or _env_port() or _free_port()
     app = create_app()
     token = app.config["SPYSCAN_TOKEN"]
-    httpd = make_server(HOST, port, app, server_class=_ThreadingWSGIServer)
+    try:
+        httpd = make_server(HOST, port, app, server_class=_ThreadingWSGIServer)
+    except OSError as e:
+        raise PortTaken(f"the app could not start on port {port}: {e}. Close the program using "
+                        "that port, or clear SPYSCAN_PORT") from e
     t = threading.Thread(target=httpd.serve_forever, name="spyscan-server", daemon=True)
     t.start()
     url = f"http://{HOST}:{port}/?t={token}"
@@ -138,7 +146,11 @@ def _write_url_file(url: str) -> None:
 
 def main(argv=None) -> int:
     """Entry point for `spyscan app`, `python -m spyscan.app`, spyscan-app."""
-    url, httpd, _ = start_server()
+    try:
+        url, httpd, _ = start_server()
+    except PortTaken as e:
+        print(f"spyscan: {e}", file=sys.stderr)
+        return 1
     _write_url_file(url)
     _wait_until_up(url)
     try:

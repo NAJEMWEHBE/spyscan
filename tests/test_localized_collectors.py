@@ -37,7 +37,7 @@ def _fake(monkeypatch, console_out: bytes, ps_out: bytes):
 
     def fake_run(args, **kw):
         calls.append(args)
-        out = ps_out if args[0] == "powershell" else console_out
+        out = ps_out if args[0].endswith("powershell.exe") else console_out
         return types.SimpleNamespace(stdout=out, stderr=b"", returncode=0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -47,7 +47,7 @@ def _fake(monkeypatch, console_out: bytes, ps_out: bytes):
 def test_localized_schtasks_falls_back_to_get_scheduledtask(monkeypatch):
     calls = _fake(monkeypatch, FR_TASKS, PS_TASKS)
     raw = services_tasks.gather()
-    assert any(a[0] == "powershell" and "Get-ScheduledTask" in a[-1] for a in calls)
+    assert any(a[0].endswith("powershell.exe") and "Get-ScheduledTask" in a[-1] for a in calls)
     tasks = [f for f in services_tasks.parse(raw) if f.kind == "scheduled_task"]
     assert [f.attrs["name"] for f in tasks] == ["\\Mise \u00e0 jour"]
     assert tasks[0].attrs["task_to_run"] == "C:\\ProgramData\\m\\m.exe /q"
@@ -63,7 +63,7 @@ def test_english_schtasks_needs_no_fallback(monkeypatch):
 def test_localized_driverquery_falls_back_to_cim(monkeypatch):
     calls = _fake(monkeypatch, FR_DRIVERS, PS_DRIVERS)
     facts = drivers.parse(drivers.gather())
-    assert any(a[0] == "powershell" and "Win32_SystemDriver" in a[-1] for a in calls)
+    assert any(a[0].endswith("powershell.exe") and "Win32_SystemDriver" in a[-1] for a in calls)
     assert [f.attrs["module"] for f in facts] == ["monflt"]
     assert facts[0].attrs["path"].endswith("monflt.sys")
 
@@ -72,7 +72,7 @@ def test_english_driverquery_needs_no_fallback(monkeypatch):
     en = b'"Module Name","Display Name","Path"\r\n"x","X","c:\\x.sys"\r\n'
     calls = _fake(monkeypatch, en, b"")
     drivers.gather()
-    assert all(a[0] != "powershell" for a in calls)
+    assert all(not a[0].endswith("powershell.exe") for a in calls)
 
 
 def test_console_output_in_the_oem_code_page_is_decoded(monkeypatch):

@@ -16,7 +16,7 @@ TOKEN = "t0k3n-for-tests"
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
-    monkeypatch.setattr(server.service, "run_baseline", lambda root, db: 1)
+    monkeypatch.setattr(server.service, "run_baseline", lambda root, db, **kw: 1)
     monkeypatch.setattr(server.canary, "clear",
                         lambda state_path: {"removed": [], "missing": []})
     a = server.create_app(root=tmp_path, db=tmp_path / "b.db", token=TOKEN)

@@ -437,7 +437,13 @@ def clear(state_path: Path | None = None) -> dict:
             except Exception:
                 failed.append(rec)
     if failed:
-        _save_state(state_path, {**data, "canaries": failed})
+        try:
+            _save_state(state_path, {**data, "canaries": failed})
+        except OSError as e:
+            raise OSError(f"these decoys are in use and still there: "
+                          f"{', '.join(r['path'] for r in failed)}. The others were removed, but their "
+                          f"list could not be updated ({e}), so they show as tripped: close the "
+                          "programs using them and clear again") from e
         return {"removed": removed, "missing": missing,
                 "failed": [str(Path(r["path"])) for r in failed]}
     try:

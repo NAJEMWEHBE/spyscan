@@ -18,7 +18,7 @@ import json
 import os
 import subprocess
 
-from spyscan.proc import NO_WINDOW
+from spyscan.proc import NO_WINDOW, system_tool
 
 # Prepended to every script. UTF-8 output; $data parsed from stdin JSON.
 _PRELUDE = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -53,9 +53,24 @@ def run(script: str, data=None, *, timeout: float = 60) -> bytes:
     """
     try:
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PRELUDE + script],
+            [system_tool("WindowsPowerShell", "v1.0", "powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", _PRELUDE + script],
             input=encode_data(data), capture_output=True, timeout=timeout,
             creationflags=NO_WINDOW, env=_env())
         return out.stdout or b""
     except Exception:
         return b""
+
+
+_DONE = "spyscan-done"
+
+
+def query(script: str, data=None, *, timeout: float = 60) -> tuple[bytes, bool]:
+    """``run``, plus whether the script reached its end: (output, finished).
+
+    Empty output alone cannot tell "nothing found" from "it failed". Give the
+    command that matters ``-ErrorAction Stop``, so its failure ends the script
+    before the closing mark."""
+    out = run(f"{script}; '{_DONE}'", data, timeout=timeout).rstrip()
+    finished = out.endswith(_DONE.encode("ascii"))
+    return (out[:-len(_DONE)] if finished else out), finished

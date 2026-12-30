@@ -40,7 +40,10 @@ class BaselineStore:
     def load_baseline(self) -> list[Fact]:
         with self._connect() as c:
             rows = c.execute("SELECT fact_json FROM baseline").fetchall()
-        return [Fact.from_dict(json.loads(r[0])) for r in rows]
+        try:
+            return [Fact.from_dict(json.loads(r[0])) for r in rows]
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise sqlite3.DatabaseError(f"a saved entry cannot be read: {e}") from e
 
 
 def baseline_count(db_path: Path) -> int | None:
