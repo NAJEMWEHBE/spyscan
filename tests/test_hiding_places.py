@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 import pefile
@@ -202,6 +203,40 @@ def test_defender_sees_every_file_an_entry_can_mean(tmp_path, bad, decoy):
         assert a["defender_hit"] and a["threat"] == "X" and found.bucket != "INFO"
 
 
+def test_defender_scans_a_program_once_however_many_entries_run_it():
+    tasks = [rf"{PS} -w hidden -f C:\ProgramData\{n}.ps1" for n in range(6)] + [r"C:\Vendor\helper.exe"]
+    rows = "".join(f'\\T{n},"{c}"\r\n' for n, c in enumerate(tasks))
+    asked = []
+
+    def defender(p):
+        asked.append(p)
+        return {"defender_hit": p == r"C:\Vendor\helper.exe", "threat": "X", "scanned": True}
+    found = build_findings([], services_tasks._parse_tasks(f"TaskName,Task To Run\r\n{rows}".encode()),
+                           IOCMatcher([], []), signer=lambda p: MS, allowlist=Allowlist(),
+                           log=lambda *a: None, first_look=True, defender=defender, defender_max=2)
+    assert sorted(asked) == [r"C:\Vendor\helper.exe", PS]
+    assert not any(f.fact.attrs.get("defender_over_limit") for f in found)
+    helper, = (f for f in found if f.fact.attrs["task_to_run"] == tasks[-1])
+    assert helper.fact.attrs["defender_hit"] and helper.bucket != "INFO"
+
+
+@pytest.mark.parametrize("files", [2, 9])
+def test_a_file_defender_did_not_answer_for_is_said(tmp_path, files):
+    command = str(tmp_path / "a.exe")
+    for _ in range(files):
+        Path(command).write_bytes(b"x")
+        command += " x.exe"
+
+    def defender(p):
+        if files == 2 and p.endswith(" x.exe"):
+            raise OSError("odd")
+        return {"defender_hit": False, "threat": "", "scanned": True}
+    facts = services_tasks._parse_tasks(f'TaskName,Task To Run\r\n\\T,"{command}"\r\n'.encode())
+    found, = build_findings([], facts, IOCMatcher([], []), signer=lambda p: MS, allowlist=Allowlist(),
+                            log=lambda *a: None, first_look=True, defender=defender)
+    assert found.fact.attrs["defender_unanswered"]
+
+
 def test_one_file_that_cannot_be_asked_about_does_not_hide_the_other(tmp_path):
     command, one, _two = _two_files(tmp_path)
 
@@ -263,6 +298,35 @@ def test_a_longer_path_counts_in_a_run_key_too(tmp_path):
     found, = build_findings([], run, IOCMatcher([], []), signer=_only_signed(tmp_path / "a.exe"),
                             allowlist=Allowlist(), log=lambda *a: None, first_look=True)
     assert found.bucket == "REVIEW" and found.fact.attrs["signed"] is False
+
+
+@pytest.mark.parametrize("rest,bucket", [("-f x.ps1", "INFO"), ("-nop " * 500 + "-enc SQBFAFgA", "REVIEW"),
+                                         ("-f x.ps1 " + "-a b " * 600, "INFO")])
+def test_padding_does_not_hide_a_switch(rest, bucket):
+    assert _judge(f"{PS} {rest}", task=True, first_look=True).bucket == bucket
+
+
+def test_too_many_words_to_try_are_not_called_good(tmp_path):
+    (tmp_path / "a.exe").write_bytes(b"x")
+    for words, good in ((40, True), (400, False)):
+        run = native._parse_run([("HKCU", "native", "Run", "v", str(tmp_path / "a.exe") + " d" * words)])
+        run[0].attrs["from_temp"] = False
+        found, = build_findings([], run, IOCMatcher([], []), signer=_only_signed(tmp_path / "a.exe"),
+                                allowlist=Allowlist(), log=lambda *a: None, first_look=True)
+        assert (found.fact.attrs["signed"] is True) == good
+
+
+@pytest.mark.parametrize("word", ["d", "d\\", "a.exe", "powershell", "x\\cmd", "-w", '"', "%X%", "a.exe,", ".exe/c", "/c@pwsh -e:x"])
+@pytest.mark.parametrize("start", [r"C:\Windows\System32\cmd.exe", "powershell", r"C:\x\y", ""])
+def test_a_huge_command_line_does_not_stall_a_scan(start, word):
+    command = f"{start} " + f"{word} " * (200_000 // (len(word) + 1))
+    facts = native._parse_run([("HKCU", "native", "Run", "v", command)]) + [
+        Fact("s", "t", "scheduled_task", "t", {"task_to_run": command}),
+        Fact("p", "p", "process", "p", {"exe": r"C:\x\d.exe"}, None, {"cmdlines": [command], "parents": ["a"]})]
+    before = time.perf_counter()
+    build_findings([], facts, IOCMatcher([], []), signer=lambda p: MS, allowlist=Allowlist(),
+                   log=lambda *a: None, first_look=True)
+    assert time.perf_counter() - before < 3
 
 
 @windows

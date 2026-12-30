@@ -119,15 +119,15 @@ def test_the_program_up_to_its_exe_is_checked(kit, entry, first_look, shown):
 
 
 @pytest.mark.parametrize("entry", [_service, _task])
-def test_defender_gets_the_file_v020_gave_it_and_counts_one_entry(kit, entry):
+def test_defender_gets_the_file_v020_gave_it_and_scans_it_once(kit, entry):
     given = []
 
     def defender(path):
         given.append(path)
         return {"defender_hit": path == kit[1], "threat": "stand-in"}
     facts = entry(f"{kit[1]} -k") + entry(f"{kit[1]} -other")
-    found = _look(facts, first_look=False, signer=lambda p: OTHER, defender=defender, defender_max=2)
-    assert [f.score for f in found] == [9, 9] and given == [kit[1], kit[1]]
+    found = _look(facts, first_look=False, signer=lambda p: OTHER, defender=defender, defender_max=1)
+    assert [f.score for f in found] == [9, 9] and given == [kit[1]]
 
 
 def test_a_plain_command_is_checked_once_and_keeps_its_signer(tmp_path, monkeypatch):

@@ -1,5 +1,6 @@
 # src/spyscan/pipeline.py
 from __future__ import annotations
+import itertools
 import re
 from pathlib import Path
 from spyscan.facts import Fact, image_path_of, make_key
@@ -83,7 +84,8 @@ def _default_signer(path: str) -> dict:
     except Exception:
         # unknown (None), not unsigned (False): a failed/slow signer must not be
         # penalized as unsigned by score_fact (see enrich.signature.authenticode).
-        return {"signed": None, "verified": None, "trusted_ms": False, "signer": ""}
+        return {"signed": None, "verified": None, "trusted_ms": False, "signer": "",
+                "status": _signature.UNANSWERED}
 
 
 def _exe_path_for(f: Fact) -> str:
@@ -99,12 +101,14 @@ def _exe_path_for(f: Fact) -> str:
 
 
 _MAX_FILES = 8
+_MAX_NAME_ENDS = 64      # a Run value may hold a million words: a scan must still finish
 
 
 def _files_for(f: Fact) -> list[str]:
     """Every file on disk that a fact's program can be; its bare path if none is found.
 
-    A command line without quotes can also mean a longer path that is there: C:\\x\\a.exe d\\b.exe is a.exe told "d\\b.exe", or b.exe in the folder "a.exe d"."""
+    A command line without quotes can also mean a longer path that is there:
+    C:\\x\\a.exe d\\b.exe is a.exe told "d\\b.exe", or b.exe in the folder "a.exe d"."""
     path = _exe_path_for(f)
     files = _signature.files_named(path)
     # a.exe,d\\b.exe: that name, or a.exe to a part of Windows that reads a list there
@@ -112,10 +116,13 @@ def _files_for(f: Fact) -> list[str]:
         files += _signature.files_named(path[:listed.end()])
     command = str(f.attrs.get("task_to_run") or f.attrs.get("path")
                   or f.attrs.get("launch_string") or "").strip()
-    if f.kind in ("scheduled_task", "service", "autostart") and not command.startswith('"'):
-        for m in re.finditer(r"(?<=\S)(?=[ \t]|$)", command):     # each place a name can end
-            if m.start() > len(path) and re.search(r"[\\/]", path):
-                files += _signature.files_named(command[:m.start()])
+    if (f.kind in ("scheduled_task", "service", "autostart") and not command.startswith('"')
+            and re.search(r"[\\/]", path)):
+        ends = re.compile(r"(?<=\S)(?=[ \t]|$)").finditer(command, len(path) + 1)
+        for m in itertools.islice(ends, _MAX_NAME_ENDS):       # each place a name can end
+            files += _signature.files_named(command[:m.start()])
+        if next(ends, None):
+            files.append(command)            # too many to try: no such file, so unclear
     return list(dict.fromkeys(files)) or [path]
 
 
@@ -140,14 +147,17 @@ def _worst_signature(files: list[str], signer) -> tuple[str, dict]:
     return path, {**sig, "file_names": sorted(names)} if names else sig
 
 
-def _defender_says(files: list[str], defender) -> dict:
-    """Defender's answer for every file an entry can mean: the first hit counts."""
+def _defender_says(files: list[str], defender, answers: dict[str, dict]) -> dict:
+    """Defender's answer for every file an entry can mean: the first hit counts.
+    ``answers`` keeps what it said, so a file many entries run is scanned once."""
     said = {"defender_hit": False, "threat": "", "scanned": len(files) <= _MAX_FILES}
     for p in files[:_MAX_FILES]:
-        try:
-            dv = defender(p)
-        except Exception:
-            dv = {"scanned": False}
+        if p.lower() not in answers:
+            try:
+                answers[p.lower()] = defender(p)
+            except Exception:
+                answers[p.lower()] = {"scanned": False}
+        dv = answers[p.lower()]
         if dv.get("defender_hit"):
             return dv
         said["scanned"] &= dv.get("scanned") is not False
@@ -189,11 +199,14 @@ _ENCODED_FLAGS = frozenset({"-e", "-ec", "-en", "-enc", "-encodedcommand"})
 _POWERSHELL = re.compile(r"(?:^|\W|/[ckr])(?:powershell|pwsh)(?:\.exe)?[\"']?\s+")
 
 
+_MAX_SWITCHES = 2000
+
+
 def _hides_its_script(switches: str) -> bool:
     """Whether PowerShell is told to hide its window or run an encoded script. It takes
     any short form of a switch, after a / or any dash; what follows the script's name
-    is the script's own."""
-    words = switches.split()
+    is the script's own. Nobody needs thousands of letters of switches: that is hiding too."""
+    words = switches[:_MAX_SWITCHES].split()
     for i, word in enumerate(words):
         if word[0] not in "-/\u2013\u2014\u2015":
             if i and words[i - 1][0] in "-/\u2013\u2014\u2015":
@@ -210,7 +223,7 @@ def _hides_its_script(switches: str) -> bool:
                 return True
         if "file".startswith(switch) or "command".startswith(switch):
             return False
-    return False
+    return len(switches) > _MAX_SWITCHES
 
 
 def _script_payload(a: dict) -> bool:
@@ -226,7 +239,7 @@ def _script_payload(a: dict) -> bool:
             return True
         for text in (low, plain):
             starts = [m.end() for m in _POWERSHELL.finditer(text)] + [0] * runs_powershell(a)
-            if any(_hides_its_script(text[n:]) for n in starts):
+            if any(_hides_its_script(text[n:n + _MAX_SWITCHES + 1]) for n in starts):
                 return True
     return False
 
@@ -382,6 +395,7 @@ def build_findings(baseline: list[Fact], current: list[Fact],
     # Defender is opt-in AND heavy (per-file MpCmdRun ~2 min), so it is capped hard
     # at defender_max -- the most-suspicious candidates first (list is score-desc).
     defender_used = defender_skipped = 0
+    defender_answers: dict[str, dict] = {}
     for fd in candidates:
         # %windir%\... and bare 'rundll32.exe' -> the real file, so the hash and
         # Defender see the same file the signer does (audit #10)
@@ -422,14 +436,15 @@ def build_findings(baseline: list[Fact], current: list[Fact],
         # since each scan is ~2 min. Candidates are score-desc, so the cap keeps the
         # most-suspicious first.
         if defender is not None:
-            if defender_used < defender_max:
-                dv = _defender_says(files, defender)
+            new = any(p.lower() not in defender_answers for p in files[:_MAX_FILES])
+            if defender_used < defender_max or not new:
+                dv = _defender_says(files, defender, defender_answers)
                 for k in _DEFENDER_ATTRS:
                     if k in dv:
                         a[k] = dv[k]
                 if dv.get("scanned") is False:
                     a["defender_unanswered"] = True
-                defender_used += 1
+                defender_used += new
             else:
                 defender_skipped += 1
                 a["defender_over_limit"] = True
