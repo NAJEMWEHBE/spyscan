@@ -1,5 +1,5 @@
 from __future__ import annotations
-import contextlib, csv, ctypes, io, os, subprocess, tempfile
+import contextlib, csv, ctypes, io, os, secrets, shutil, subprocess, tempfile
 from pathlib import Path
 from spyscan.facts import Fact, make_key
 from spyscan.proc import NO_WINDOW, is_admin
@@ -79,16 +79,46 @@ def microsofts_own(path) -> bool:
         said.get("file_names") or ())
 
 
-def _private_parent() -> str | None:
-    """Where the private copy's folder goes: None is the user's own Temp folder. An
-    elevated scan must not use that one: the user's other programs can swap any
-    folder in it, so there it is Program Files, as HKLM names it."""
-    if not is_admin():
-        return None
+def _private_folder():
+    """A fresh folder for the private copy, removed afterwards. An elevated scan needs
+    one that the user's other programs cannot write to: Windows gives a folder made
+    in Temp to the user, who could swap it or put a DLL beside the copy."""
+    return _admin_folder() if is_admin() else tempfile.TemporaryDirectory(prefix="spyscan-")
+
+
+@contextlib.contextmanager
+def _admin_folder():
+    """A folder in Program Files (as HKLM names it) that only administrators and
+    Windows itself can write to, and that administrators own, not the user. OW: the
+    user still owns the copy put in it, and may only read it, not open it up again."""
     import winreg
+    from ctypes import wintypes as w
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                        r"SOFTWARE\Microsoft\Windows\CurrentVersion") as k:
-        return winreg.QueryValueEx(k, "ProgramFilesDir")[0]
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion") as key:
+        parent = winreg.QueryValueEx(key, "ProgramFilesDir")[0]
+    folder = os.path.join(parent, f"spyscan-{secrets.token_hex(8)}")
+
+    class Attributes(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", w.BOOL)]
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    kernel.CreateDirectoryW.argtypes = [w.LPCWSTR, ctypes.POINTER(Attributes)]
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    descriptor = ctypes.c_void_p()
+    if not convert("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;OW)", 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attributes = Attributes(ctypes.sizeof(Attributes), descriptor, False)
+        if not kernel.CreateDirectoryW(folder, ctypes.byref(attributes)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 @contextlib.contextmanager
@@ -146,7 +176,7 @@ def gather() -> bytes:                       # impure edge (integration-tested)
                               "so it was not started")
     if len(content) > _SIZE_LIMIT:
         raise refused
-    with tempfile.TemporaryDirectory(prefix="spyscan-", dir=_private_parent()) as folder:
+    with _private_folder() as folder:
         copy = Path(folder) / "autorunsc64.exe"
         copy.write_bytes(content)
         with _locked(copy):
@@ -264,8 +294,11 @@ class AutorunsCollector(Collector):
     def gather(self, ctx: ScanContext) -> bytes:
         try:
             raw = gather()
-        except PermissionError as e:
-            ctx.problems.append(f"the fuller autostart list: {e}")
+        except FileNotFoundError:
+            raise                                # none installed: nothing is missed
+        except OSError as e:
+            if not autorunsc_available():        # else service.collect_all names it
+                ctx.problems.append(f"the fuller autostart list: {e}")
             raise
         if "Entry Location" not in _decode(raw):
             # autostart_native stepped aside for it, so nothing else covers these

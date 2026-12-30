@@ -8,7 +8,7 @@ from spyscan.finding import Finding
 from spyscan.diff import diff_facts
 from spyscan.score import score_fact, no_resolvable_parent
 from spyscan.rules.ioc import IOCMatcher
-from spyscan.allowlist import Allowlist, script_host_args
+from spyscan.allowlist import Allowlist, runs_powershell, script_host_args
 from spyscan.enrich import signature as _signature
 from spyscan.enrich import hashing as _hashing
 from spyscan.resources import bundle_dir
@@ -126,9 +126,33 @@ def _is_enrich_candidate(finding: "Finding") -> bool:
 # user-writable folders, a network share, a URL, inline script or base64.
 _PAYLOAD_PLACES = ("\\users\\", "\\programdata\\", "\\appdata\\", "\\temp\\",
                    "http://", "https://", "vbscript:", "javascript:")
-# PowerShell takes any short form of a switch, after a / or any dash
-_SWITCH = re.compile(r"(?:^|\s)[-/\u2013-\u2015](\w+)")
-_HIDDEN = re.compile(r"(?:^|\s)[-/\u2013-\u2015]w[a-z]*[\s:]+[\"']?(?:hidden|1)\b")
+_ENCODED_FLAGS = frozenset({"-e", "-ec", "-en", "-enc", "-encodedcommand"})
+# PowerShell started by another host: cmd /c ... powershell.exe <its switches>
+_POWERSHELL = re.compile(r"(?:^|[\s\"'\\/&|(])(?:powershell|pwsh)(?:\.exe)?[\"']?\s+")
+
+
+def _hides_its_script(switches: str) -> bool:
+    """Whether PowerShell is told to hide its window or run an encoded script. It takes
+    any short form of a switch, after a / or any dash; what follows the script's name
+    is the script's own."""
+    words = switches.split()
+    for i, word in enumerate(words):
+        if word[0] not in "-/\u2013\u2014\u2015":
+            if i and words[i - 1][0] in "-/\u2013\u2014\u2015":
+                continue                                  # the value of the switch before it
+            return False
+        switch, _, value = word[1:].partition(":")
+        if not switch:
+            continue
+        if switch == "ec" or "encodedcommand".startswith(switch):
+            return True
+        if "windowstyle".startswith(switch):
+            value = (value or "".join(words[i + 1:i + 2])).strip("\"'")
+            if value == "1" or (value and "hidden".startswith(value)):
+                return True
+        if "file".startswith(switch) or "command".startswith(switch):
+            return False
+    return False
 
 
 def _script_payload(a: dict) -> bool:
@@ -139,8 +163,10 @@ def _script_payload(a: dict) -> bool:
         low = args.lower()
         if low.startswith("\\\\") or " \\\\" in low or any(p in low for p in _PAYLOAD_PLACES):
             return True
-        if _HIDDEN.search(low) or any(t == "ec" or "encodedcommand".startswith(t)
-                                      for t in _SWITCH.findall(low)):
+        if any(t in _ENCODED_FLAGS for t in low.split()):
+            return True
+        starts = [m.end() for m in _POWERSHELL.finditer(low)] + [0] * runs_powershell(a)
+        if any(_hides_its_script(low[n:]) for n in starts):
             return True
     return False
 

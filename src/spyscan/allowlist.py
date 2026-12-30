@@ -82,11 +82,18 @@ def _program(attrs: dict) -> str:
     return exe_from_command(str(command)) if command else image_path_of(attrs)
 
 
+def _names(attrs: dict) -> set[str]:
+    """A fact's program by its file name and by the name in its own signed version
+    info, which a renamed copy keeps."""
+    return {host_name(_program(attrs)), *(attrs.get("file_names") or ())}
+
+
 def is_script_host(attrs: dict) -> bool:
-    """Whether a fact's program is one of _SCRIPT_HOSTS, by its name or by the name
-    in its own signed version info (a renamed copy)."""
-    return not _SCRIPT_HOSTS.isdisjoint(
-        {host_name(_program(attrs)), *(attrs.get("file_names") or ())})
+    return not _SCRIPT_HOSTS.isdisjoint(_names(attrs))
+
+
+def runs_powershell(attrs: dict) -> bool:
+    return not _names(attrs).isdisjoint({"powershell", "pwsh"})
 
 
 def _runs_foreign_payload(attrs: dict) -> bool:

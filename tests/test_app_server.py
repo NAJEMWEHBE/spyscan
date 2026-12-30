@@ -48,6 +48,12 @@ def test_status_shape_no_baseline(client, tmp_path):
     assert "path" in d["allowlist"] and "counts" in d["allowlist"]
 
 
+def test_the_page_names_the_allowlist_that_outlives_the_app(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(server.service, "allowlist_edit_path", lambda root: tmp_path / "keep.json")
+    said = client.get("/api/status").get_json()["allowlist"]
+    assert said["path"] == str(tmp_path / "keep.json") and said["exists"] is False
+
+
 def test_status_reports_baseline(tmp_path, monkeypatch):
     monkeypatch.setattr(server.service, "run_baseline",
                         lambda root, db, **kw: 3)

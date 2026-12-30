@@ -1,16 +1,19 @@
 """Four ways a spy program could hide from spyscan, or have it start a planted tool."""
 import os
+import re
 import shutil
 from pathlib import Path
 
 import pytest
 
+from spyscan import powershell
 from spyscan.allowlist import Allowlist
 from spyscan.collectors import autoruns, services_tasks
 from spyscan.collectors import autostart_native as native
 from spyscan.collectors.base import ScanContext
 from spyscan.enrich import signature
 from spyscan.pipeline import build_findings
+from spyscan.proc import is_admin
 from spyscan.rules.ioc import IOCMatcher
 
 MS = {"signed": True, "verified": True, "trusted_ms": True, "status": "Valid",
@@ -62,7 +65,8 @@ def _judge(command, *, task, first_look):
 @pytest.mark.parametrize("first_look", [True, False], ids=["first-look", "with-baseline"])
 @pytest.mark.parametrize("args", [
     "-w hidden -c iex(gc x)", "-WindowStyle Hidden -File x.ps1", "/w hidden -f x.ps1",
-    "-windowstyle:hidden -f x.ps1", "-enc SQBFAFgA", "-encod SQBFAFgA", "/e SQBFAFgA",
+    "-windowstyle:hidden -f x.ps1", "-w h -f x.ps1", "-nop -w hid -c iex(x)", "-w 1 -c iex(x)",
+    "-ep bypass -w 'hidden' -f x.ps1", "-enc SQBFAFgA", "-encod SQBFAFgA", "/e SQBFAFgA",
     r"-f C:\Users\Public\x.ps1"])
 def test_a_hidden_script_is_shown(task, first_look, args):
     assert _judge(f"{PS} {args}", task=task, first_look=first_look).bucket == "REVIEW"
@@ -101,7 +105,18 @@ def test_windows_own_programs_stay_known_good(command):
         assert found.score == 0 and found.fact.attrs["allowlisted"]
 
 
+@pytest.mark.parametrize("args", [
+    "/c powershell -w h -c iex(x)", "/c start /min pwsh.exe -nop -enc SQBFAFgA",
+    r"/c C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -e SQBFAFgA"])
+def test_a_hidden_script_started_through_cmd_is_shown(args):
+    found = _judge(rf"C:\Windows\System32\cmd.exe {args}", task=True, first_look=True)
+    assert found.bucket == "REVIEW"
+
+
 @pytest.mark.parametrize("command", [
+    r"C:\Windows\System32\cmd.exe /e:on /c C:\Windows\x.cmd",
+    r"C:\Windows\System32\cscript.exe /e:vbscript C:\Windows\x.txt",
+    PS + r" -NoProfile -File C:\Windows\x.ps1 /env prod -w 1",         # the script's own
     r"C:\Windows\System32\rundll32.exe C:\Windows\System32\x.dll,Run",
     PS + " -ExecutionPolicy Bypass -File C:\\Windows\\x.ps1"])
 def test_windows_own_script_tasks_do_not_fill_a_first_look(command):
@@ -183,7 +198,41 @@ def test_another_microsoft_program_under_its_name_is_refused(tool):
 @pytest.mark.parametrize("admin", [True, False])
 def test_an_elevated_scan_keeps_its_copy_where_only_administrators_write(monkeypatch, admin):
     monkeypatch.setattr(autoruns, "is_admin", lambda: admin)
-    folder = autoruns._private_parent()
-    assert (folder is not None) is admin
-    if admin:
-        assert Path(folder) == Path(os.environ["ProgramFiles"])
+    made = []
+    monkeypatch.setattr(autoruns, "_admin_folder", lambda: made.append(1) or _Folder())
+    with autoruns._private_folder():
+        pass
+    assert bool(made) is admin
+
+
+class _Folder:
+    def __enter__(self):
+        return "x"
+
+    def __exit__(self, *e):
+        pass
+
+
+@pytest.mark.skipif(os.name != "nt" or not is_admin(), reason="needs administrator rights")
+def test_only_administrators_can_write_beside_the_copy():
+    with autoruns._admin_folder() as folder:
+        (Path(folder) / "a.exe").write_bytes(b"x")
+        assert Path(folder).parent == Path(os.environ["ProgramFiles"])
+        for path in (folder, str(Path(folder) / "a.exe")):
+            sddl = powershell.run("(Get-Acl -LiteralPath $data).Sddl", path).decode().strip()
+            rights = {who: what for what, who in re.findall(r"\(A;[^;]*;(\w+);;;(\w+)\)", sddl)}
+            assert rights == {"SY": "FA", "BA": "FA", "OW": "FR"}, sddl
+            assert path != folder or sddl.startswith("O:BA"), sddl
+    assert not Path(folder).exists()
+
+
+def test_an_autorunsc_that_cannot_be_read_is_named(tool, tmp_path, monkeypatch):
+    # the Store's app aliases: Windows can start them, but no program can read them
+    def denied(*a, **k):
+        raise OSError(22, "Invalid argument")
+    monkeypatch.setattr(autoruns, "microsofts_own", lambda p: False)
+    monkeypatch.setattr(autoruns, "open", denied, raising=False)
+    ctx = ScanContext(root=tmp_path, now=0.0)
+    with pytest.raises(OSError):
+        autoruns.AutorunsCollector().gather(ctx)
+    assert len(ctx.problems) == 1 and "Invalid argument" in ctx.problems[0]
